@@ -1,0 +1,14 @@
+Sin la entrada «default» en el árbol raíz, btrfs reutilizaba la ruta sin soltarla y se quedaba con un bloqueo de lectura
+para siempre: el siguiente borrado de un subvolumen podía detener el disco entero.
+--- a/fs/btrfs/inode.c
++++ b/fs/btrfs/inode.c
+@@ -4681,8 +4681,8 @@
+ 				  key.objectid);
+ 			return ret;
+ 		}
+-		btrfs_release_path(path);
+ 	}
++	btrfs_release_path(path);
+ 
+ 	key.objectid = btrfs_root_id(root);
+ 	key.type = BTRFS_ROOT_REF_KEY;
