@@ -1,9 +1,10 @@
-122d144eeb9cb7cf6b01e35744d31206a8ec924f6879e496ed7d9406c795f0e54faa20cd6d926af8dd5c901344aaa3c5cfb995011d18734ace284e0ed4383002
-version = 0.5.0
-serie = 1798568348
+540671139cd6c94fd84433460dcb10d8c7c094f506f115bc42c370acd1b4df966a3ed4ef91148f0004c2de35098bfb2f30fc63c1756c3a73a5a30a9c32c54000
+version = 0.6.0
+serie = 1798573305
 fecha = 2026-12-29
-lista = e4ccb357573962312734c6ac7349373013ddc9bf28e082e7fdc153fc472a77ec
-tam = 658662127
-nota1 = Módulo opcional de juegos con Steam y Epic Games
-nota2 = Las versiones nuevas llegan solas desde GitHub
-nota3 = Corregido un fallo que podía bloquear el disco
+lista = 534aa177ac41dbf8047705008520645ac89d26e0f6099b3b8f829f7ca183edab
+tam = 663088926
+nota1 = Cámara integrada de los Samsung Galaxy Book6 y otros portátiles Intel, y aplicación Cámara
+nota2 = Menú principal con todo: Super+Escape o el logotipo
+nota3 = Temas, fondo de escritorio y creador de temas con una foto
+nota4 = man y las ayudas de la terminal, en castellano
