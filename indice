@@ -1,0 +1,9 @@
+122d144eeb9cb7cf6b01e35744d31206a8ec924f6879e496ed7d9406c795f0e54faa20cd6d926af8dd5c901344aaa3c5cfb995011d18734ace284e0ed4383002
+version = 0.5.0
+serie = 1798568348
+fecha = 2026-12-29
+lista = e4ccb357573962312734c6ac7349373013ddc9bf28e082e7fdc153fc472a77ec
+tam = 658662127
+nota1 = Módulo opcional de juegos con Steam y Epic Games
+nota2 = Las versiones nuevas llegan solas desde GitHub
+nota3 = Corregido un fallo que podía bloquear el disco
