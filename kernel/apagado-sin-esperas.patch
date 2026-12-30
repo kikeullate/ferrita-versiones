@@ -1,0 +1,88 @@
+--- a/drivers/base/base.h	2026-12-29 23:09:45.375731783 +0000
++++ b/drivers/base/base.h	2026-12-29 23:10:01.915795736 +0000
+@@ -240,6 +240,7 @@
+ 			 void (*fn)(struct device *, void *, void *),
+ 			 void *data);
+ int devres_release_all(struct device *dev);
++void wait_for_device_probe_shutdown(void);
+ void device_block_probing(void);
+ void device_unblock_probing(void);
+ void deferred_probe_extend_timeout(void);
+--- a/drivers/base/core.c	2026-12-29 23:09:45.369542852 +0000
++++ b/drivers/base/core.c	2026-12-29 23:10:01.916604059 +0000
+@@ -4874,12 +4874,25 @@
+ /**
+  * device_shutdown - call ->shutdown() on each device to shutdown.
+  */
++static bool device_lock_shutdown(struct device *dev)
++{
++	unsigned long end = jiffies + HZ;
++
++	while (!device_trylock(dev)) {
++		if (time_after(jiffies, end)) {
++			dev_warn(dev, "still busy: shutting down without it\n");
++			return false;
++		}
++		msleep(10);
++	}
++	return true;
++}
++
+ void device_shutdown(void)
+ {
+ 	struct device *dev, *parent;
+ 
+-	wait_for_device_probe();
+-	device_block_probing();
++	wait_for_device_probe_shutdown();
+ 
+ 	cpufreq_suspend();
+ 
+@@ -4908,9 +4921,13 @@
+ 		spin_unlock(&devices_kset->list_lock);
+ 
+ 		/* hold lock to avoid race with probe/release */
+-		if (parent)
+-			device_lock(parent);
+-		device_lock(dev);
++		if (parent && !device_lock_shutdown(parent))
++			goto next;
++		if (!device_lock_shutdown(dev)) {
++			if (parent)
++				device_unlock(parent);
++			goto next;
++		}
+ 
+ 		/* Don't allow any more runtime suspends */
+ 		pm_runtime_get_noresume(dev);
+@@ -4934,7 +4951,7 @@
+ 		device_unlock(dev);
+ 		if (parent)
+ 			device_unlock(parent);
+-
++next:
+ 		put_device(dev);
+ 		put_device(parent);
+ 
+--- a/drivers/base/dd.c	2026-12-29 23:09:45.372759469 +0000
++++ b/drivers/base/dd.c	2026-12-29 23:10:01.915477296 +0000
+@@ -825,6 +825,19 @@
+ }
+ EXPORT_SYMBOL_GPL(wait_for_device_probe);
+ 
++/*
++ * Same, for shutdown: a driver stuck in its probe must not keep the machine
++ * on for ever.
++ */
++void wait_for_device_probe_shutdown(void)
++{
++	defer_all_probes = true;
++	if (wait_event_timeout(probe_waitqueue, atomic_read(&probe_count) == 0, 3 * HZ))
++		wait_for_device_probe();
++	else
++		pr_warn("a driver is still probing: shutting down without it\n");
++}
++
+ static int __driver_probe_device(const struct device_driver *drv, struct device *dev)
+ {
+ 	int ret = 0;

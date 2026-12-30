@@ -1,10 +1,11 @@
-f1b159c5af4614cfb7d12adb8def410aa53f8b93ced47a3edbe9179d92f73c9a41df0ab2a0e144f768791443253cee16a58276105787de355c573b0a6989b50b
-version = 0.7.0
-serie = 1798576677
-fecha = 2026-12-29
-lista = 65a4adeb1597b1286e41b6cbded54d6f09845880760619c9370a25a01725ad92
-tam = 658592065
-nota1 = IA en tu equipo: Ferrita elige sola el modelo que va holgado, lo prueba y suelta la memoria cuando no se usa
-nota2 = Puedes enlazar tus suscripciones de ChatGPT y Claude Code
-nota3 = El creador de temas reconoce lo que sale en la foto, con la IA activada
-nota4 = Todo el sistema en español o en inglés: se elige al instalar y en Ajustes, Equipo
+a86e46578bcb09e9f27f2adbabce98f2628d1598e7526befe5eadb97680a2f46642936310d0eb9eda4d29c93a31a3796b1a00f5e8d3672905db5f69977069000
+version = 0.8.0
+serie = 1798589126
+fecha = 2026-12-30
+lista = 8777d0856613ec2b7c0d5ad103545da44c90d7877e744820bac154cabb36c6ca
+tam = 660439548
+nota1 = Wifi e internet corregidos
+nota2 = Pantalla de encendido y de apagado, sin texto del kernel
+nota3 = Un solo menú y tamaño de 100 a 200 %
+nota4 = Menos consumo con batería; cambios en sonido, cámara y Bluetooth
+nota5 = Archivos en columnas
