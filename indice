@@ -1,12 +1,13 @@
-718f6268a3f01f6a69fbb42b0009074106303d3529b8dfa148958470793190563b335167d51edd40776879a0a4c79d4502518ffc9ff74370d8dbbf6ea50ec90c
-version = 0.8.12
-serie = 1798717983
+ef6037d7068638707184c114b0c8c9db6d99bf32d0551da40831d59ef216197389c6976152f7fff6d3ad653575d2e7c52b4379abba423ded4b89fcf016144500
+version = 0.8.13
+serie = 1798727287
 fecha = 2026-12-31
-lista = 398ce090662c0bbaa8a3a962c124357c9967a9d0083df71a69927c6fb0314aef
-tam = 1215707787
-nota1 = Navegador: los vídeos ya no se pausan solos ni atascan el equipo, el motor ya no se para al abrir algunas webs, conserva tu sesión y puedes compartir la pantalla
-nota2 = Dictado: abre el micrófono de los portátiles que arrancaban con él cerrado, y avisa si no oye nada
-nota3 = Ventanas con el ratón: arrastra con el botón derecho para sacarlas del mosaico, y con el izquierdo para devolverlas
-nota4 = Archivos y discos de Windows y Mac, y comprimidos ZIP, 7z, RAR y DMG
-nota5 = Galena funciona en Ferrita, y las aplicaciones de fuera salen en español y a juego con tu tema
-nota6 = Los enlaces de correo abren Correo, y Cine recuerda dónde está tu Plex
+lista = eb3fb8bb768b6cc7c22395ed31c9b8690f11df447743244c0ef68bb817432a2b
+tam = 1234025546
+nota1 = Navegador: una web que no contesta ya no bloquea la pestaña, y el vídeo y el desplazamiento son más fluidos
+nota2 = Claude y ChatGPT en su propia ventana, sin navegador: menú, Inteligencia artificial
+nota3 = Fotos: pon fondos y crea temas desde tus fotos. Montaje, nuevo: corta y junta vídeos y ponles música
+nota4 = Archivos: menú del botón derecho, avance de las copias y miniaturas
+nota5 = El menú de Ferrita se mueve con la rueda y con dos dedos, y los aparatos Bluetooth salen con su nombre
+nota6 = Aviso en la barra cuando hay una versión nueva, y una ventana que te guía
+nota7 = Algo va mal, en Ayuda: manda al momento lo que esté fallando, si tienes los informes activados

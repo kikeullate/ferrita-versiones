@@ -4282,6 +4282,7 @@ version = "0.9.0"
 dependencies = [
  "dpi",
  "euclid",
+ "gleam",
  "libc",
  "memmap2",
  "rustls",

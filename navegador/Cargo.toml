@@ -11,6 +11,7 @@ servo = { path = "/work/servo/components/servo", default-features = false, featu
 servo-allocator = { path = "/work/servo/components/allocator", features = ["use-jemalloc"] }
 dpi = "0.1"
 euclid = "0.22"
+gleam = "0.15"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 url = "2"
 memmap2 = "0.9"

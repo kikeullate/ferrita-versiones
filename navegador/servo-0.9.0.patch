@@ -276,7 +276,7 @@ index 290d7348de7dda3372efbbea0311cf065e0d3d38..645c177f073a65838bed7465703194a1
              media_testing_enabled: false,
              network_connection_timeout: 15,
 diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
-index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e37a30ffa9 100644
+index 63094fe27c0324c5521336739a9c7fddb25d3b9f..a5c4ad9075a8e8da8538457eab37e7d166cdf4ae 100644
 --- a/components/constellation/constellation.rs
 +++ b/components/constellation/constellation.rs
 @@ -90,9 +90,11 @@ use std::collections::hash_map::Entry;
@@ -538,7 +538,64 @@ index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e3
      #[servo_tracing::instrument(skip_all)]
      fn handle_request_from_embedder(&mut self, message: EmbedderToConstellationMessage) {
          trace_msg_from_embedder!(message, "{message:?}");
-@@ -1515,6 +1429,12 @@ where
+@@ -1347,8 +1261,7 @@ where
+                 self.handle_allow_navigation_response(pipeline_id, allowed);
+             },
+             // Load a new page from a typed url
+-            // If there is already a pending page (self.pending_changes), it will not be overridden;
+-            // However, if the id is not encompassed by another change, it will be.
++            // If there is already a pending page (self.pending_changes), it will be cancelled.
+             EmbedderToConstellationMessage::LoadUrl(webview_id, url_request) => {
+                 let mut load_data = LoadData::new_for_new_unrelated_webview(url_request.url);
+ 
+@@ -1359,12 +1272,19 @@ where
+                 let ctx_id = BrowsingContextId::from(webview_id);
+                 let pipeline_id = match self.browsing_contexts.get(&ctx_id) {
+                     Some(ctx) => ctx.pipeline_id,
+-                    None => {
+-                        return warn!("{}: LoadUrl for unknown browsing context", webview_id);
+-                    },
++                    None => return self.replace_first_load(webview_id, load_data),
+                 };
+                 // Since this is a top-level load, initiated by the embedder, go straight to load_url,
+                 // bypassing schedule_navigation.
++                //
++                // That is where <https://html.spec.whatwg.org/multipage/#navigate> aborts the
++                // document that is left behind. If nobody did it, its unfinished loads would go on
++                // for as long as it is in the session history.
++                if let Some(pipeline) = self.pipelines.get(&pipeline_id) {
++                    let _ = pipeline
++                        .event_loop
++                        .send(ScriptThreadMessage::AbortDocument(pipeline_id));
++                }
+                 self.load_url(
+                     webview_id,
+                     pipeline_id,
+@@ -1390,6 +1310,13 @@ where
+             },
+             // Handle a forward or back request
+             EmbedderToConstellationMessage::TraverseHistory(request) => {
++                // Going back while a page is on its way means not waiting for it any longer.
++                if self
++                    .browsing_contexts
++                    .contains_key(&BrowsingContextId::from(request.webview_id))
++                {
++                    self.handle_stop_loading(request.webview_id);
++                }
+                 self.handle_traverse_session_history_msg(request);
+             },
+             EmbedderToConstellationMessage::ChangeViewportDetails(
+@@ -1418,6 +1345,9 @@ where
+             EmbedderToConstellationMessage::Reload(webview_id) => {
+                 self.handle_reload_msg(webview_id);
+             },
++            EmbedderToConstellationMessage::StopLoading(webview_id) => {
++                self.handle_stop_loading(webview_id);
++            },
+             EmbedderToConstellationMessage::LogEntry(event_loop_id, thread_name, entry) => {
+                 self.handle_log_entry(event_loop_id, thread_name, entry);
+             },
+@@ -1515,6 +1445,12 @@ where
              EmbedderToConstellationMessage::ClearSessionHistory(webview_id) => {
                  self.handle_clear_session_history(webview_id);
              },
@@ -551,7 +608,7 @@ index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e3
              EmbedderToConstellationMessage::SetNetworkOnlineState(online) => {
                  self.handle_set_network_online_state(online);
              },
-@@ -1984,17 +1904,16 @@ where
+@@ -1984,17 +1920,16 @@ where
                      "Document ancestor origin details retrieval after closure",
                  );
              },
@@ -578,7 +635,7 @@ index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e3
                  }
              },
              ScriptToConstellationMessage::RegisterInterest(interest) => {
-@@ -2161,6 +2080,12 @@ where
+@@ -2161,6 +2096,12 @@ where
          pipeline_id: &PipelineId,
          origin: &ImmutableOrigin,
      ) -> Result<(), ()> {
@@ -591,7 +648,7 @@ index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e3
          let pipeline_origin = match self.pipelines.get(pipeline_id) {
              Some(pipeline) => pipeline.load_data.url.origin(),
              None => {
-@@ -2602,110 +2527,180 @@ where
+@@ -2602,110 +2543,180 @@ where
          }
      }
  
@@ -714,11 +771,8 @@ index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e3
 +
 +        self.sw_manager = Some((own_sender.clone(), pipeline_id));
 +        Some(own_sender)
-     }
- 
--    /// <https://www.w3.org/TR/service-workers/#algorithms>
--    /// Algorithms invoked from in-parallel steps run on the service worker mananager,
--    /// per origin and routed by the constellation.
++    }
++
 +    /// Whether a document can use the service workers of an origin. The ones of private webviews
 +    /// don't have any.
 +    fn can_use_service_workers(&self, pipeline_id: PipelineId, origin: &ImmutableOrigin) -> bool {
@@ -731,8 +785,11 @@ index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e3
 +            .is_none_or(|browsing_context| browsing_context.is_private);
 +        !is_private
 +            && (&pipeline.url.origin() == origin || &pipeline.load_data.url.origin() == origin)
-+    }
-+
+     }
+ 
+-    /// <https://www.w3.org/TR/service-workers/#algorithms>
+-    /// Algorithms invoked from in-parallel steps run on the service worker mananager,
+-    /// per origin and routed by the constellation.
 +    /// <https://w3c.github.io/ServiceWorker/#algorithms>
 +    ///
 +    /// The algorithms run in the service worker manager.
@@ -860,7 +917,7 @@ index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e3
          }
      }
  
-@@ -2867,6 +2862,19 @@ where
+@@ -2867,6 +2878,19 @@ where
              error!("Failed to join on the bhm background thread.");
          }
  
@@ -880,7 +937,7 @@ index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e3
          // At this point, there are no active pipelines,
          // so we can safely block on other threads, without worrying about deadlock.
          // Channels to receive signals when threads are done exiting.
-@@ -2980,13 +2988,6 @@ where
+@@ -2980,13 +3004,6 @@ where
              }
          }
  
@@ -894,7 +951,7 @@ index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e3
          let canvas_exit_receiver = if let Some((canvas_sender, _)) = self.canvas.get() {
              debug!("Exiting Canvas Paint thread.");
              let (canvas_exit_sender, canvas_exit_receiver) = unbounded();
-@@ -3072,32 +3073,6 @@ where
+@@ -3072,32 +3089,6 @@ where
          self.async_runtime.shutdown();
      }
  
@@ -927,7 +984,7 @@ index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e3
      fn handle_pipeline_exited(&mut self, pipeline_id: PipelineId, exit_source: PipelineExitSource) {
          debug!("{}: Exited", pipeline_id);
          self.remove_worker_animation_frame_providers_for_pipeline(pipeline_id);
-@@ -3106,7 +3081,7 @@ where
+@@ -3106,7 +3097,7 @@ where
              return;
          };
  
@@ -936,7 +993,7 @@ index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e3
  
          // Let the embedding layer release resources it is holding on this pipeline's behalf.
          self.constellation_to_embedder_proxy
-@@ -3655,6 +3630,19 @@ where
+@@ -3655,6 +3646,19 @@ where
              ..
          } = load_info.info;
  
@@ -956,7 +1013,194 @@ index 63094fe27c0324c5521336739a9c7fddb25d3b9f..672ef32c0ef8e3b57823ba8111afe4e3
          // If no url is specified, reload.
          let old_pipeline = load_info
              .old_pipeline_id
-@@ -6622,12 +6610,6 @@ where
+@@ -4279,8 +4283,7 @@ where
+     }
+ 
+     /// Perform a navigation previously requested by script, if approved by the embedder.
+-    /// If there is already a pending page (self.pending_changes), it will not be overridden;
+-    /// However, if the id is not encompassed by another change, it will be.
++    /// If there is already a pending page (self.pending_changes), it will be cancelled;
+     fn handle_allow_navigation_response(&mut self, pipeline_id: PipelineId, allowed: bool) {
+         let pending = self.pending_approval_navigations.remove(&pipeline_id);
+ 
+@@ -4425,16 +4428,6 @@ where
+                 None
+             },
+             None => {
+-                // Make sure no pending page would be overridden.
+-                if let Some(webview) = self.webviews.get(&webview_id) &&
+-                    webview.pending_changes.iter().any(|pending_change| {
+-                        pending_change.browsing_context_id == browsing_context_id
+-                    })
+-                {
+-                    // id that sent load msg is being changed already; abort
+-                    return None;
+-                }
+-
+                 if self.get_activity(source_id) == DocumentActivity::Inactive {
+                     // Disregard this load if the navigating pipeline is not actually
+                     // active. This could be caused by a delayed navigation (eg. from
+@@ -4443,9 +4436,6 @@ where
+                     return None;
+                 }
+ 
+-                // Being here means either there are no pending changes, or none of the pending
+-                // changes would be overridden by changing the subframe associated with source_id.
+-
+                 // Create the new pipeline
+ 
+                 let replace = if history_handling == NavigationHistoryBehavior::Replace {
+@@ -4470,18 +4460,26 @@ where
+                     None,
+                 );
+ 
+-                if let Some(webview) = self.webviews.get_mut(&webview_id) {
+-                    webview.add_pending_change(SessionHistoryChange {
+-                        webview_id,
+-                        browsing_context_id,
+-                        new_pipeline_id,
+-                        replace,
+-                        // `load_url` is always invoked on an existing browsing context.
+-                        new_browsing_context_info: None,
+-                        viewport_details,
+-                    });
+-                } else {
++                let Some(webview) = self.webviews.get_mut(&webview_id) else {
+                     warn!("Could not find WebView for URL load: ({webview_id:?})");
++                    return Some(new_pipeline_id);
++                };
++                // <https://html.spec.whatwg.org/multipage/#set-the-ongoing-navigation>
++                // A new navigation cancels the one that was underway. Otherwise a server that
++                // never answers would leave the WebView unable to go anywhere else.
++                let superseded_pending_changes =
++                    webview.remove_pending_changes_for_browsing_context_id(browsing_context_id);
++                webview.add_pending_change(SessionHistoryChange {
++                    webview_id,
++                    browsing_context_id,
++                    new_pipeline_id,
++                    replace,
++                    // `load_url` is always invoked on an existing browsing context.
++                    new_browsing_context_info: None,
++                    viewport_details,
++                });
++                for change in superseded_pending_changes {
++                    self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
+                 }
+ 
+                 Some(new_pipeline_id)
+@@ -4489,6 +4487,89 @@ where
+         }
+     }
+ 
++    /// Go to another URL in a WebView whose first document has not arrived yet, so that it has no
++    /// browsing context to navigate. The new load takes the place of the first one.
++    #[servo_tracing::instrument(skip_all)]
++    fn replace_first_load(&mut self, webview_id: WebViewId, load_data: LoadData) {
++        let browsing_context_id = BrowsingContextId::from(webview_id);
++        let Some(webview) = self.webviews.get_mut(&webview_id) else {
++            return warn!("{webview_id}: LoadUrl for unknown WebView");
++        };
++        let mut superseded =
++            webview.remove_pending_changes_for_browsing_context_id(browsing_context_id);
++        let Some(mut change) = superseded.pop() else {
++            return warn!("{webview_id}: LoadUrl for unknown browsing context");
++        };
++        let old_pipeline_id = change.new_pipeline_id;
++        let new_pipeline_id = PipelineId::new();
++        change.new_pipeline_id = new_pipeline_id;
++        let (viewport_details, is_private) = (
++            change.viewport_details,
++            change
++                .new_browsing_context_info
++                .as_ref()
++                .is_some_and(|info| info.is_private),
++        );
++        let opener = self
++            .pipelines
++            .get(&old_pipeline_id)
++            .and_then(|pipeline| pipeline.opener);
++        self.new_pipeline(
++            new_pipeline_id,
++            browsing_context_id,
++            webview_id,
++            None,
++            opener,
++            viewport_details,
++            load_data,
++            is_private,
++            TargetSnapshotParams::default(),
++            None,
++        );
++        if let Some(webview) = self.webviews.get_mut(&webview_id) {
++            webview.add_pending_change(change);
++        }
++        superseded
++            .iter()
++            .map(|change| change.new_pipeline_id)
++            .chain([old_pipeline_id])
++            .for_each(|id| self.close_pipeline(id, DiscardBrowsingContext::No));
++    }
++
++    /// The top-level load that is still waiting for its document, if there is one.
++    fn pending_top_level_load(&self, webview_id: WebViewId) -> Option<LoadData> {
++        let browsing_context_id = BrowsingContextId::from(webview_id);
++        let change = self
++            .webviews
++            .get(&webview_id)?
++            .pending_changes
++            .iter()
++            .rev()
++            .find(|change| change.browsing_context_id == browsing_context_id)?;
++        self.pipelines
++            .get(&change.new_pipeline_id)
++            .map(|pipeline| pipeline.load_data.clone())
++    }
++
++    #[servo_tracing::instrument(skip_all)]
++    fn handle_stop_loading(&mut self, webview_id: WebViewId) {
++        let browsing_context_id = BrowsingContextId::from(webview_id);
++        if !self.browsing_contexts.contains_key(&browsing_context_id) {
++            // There is no previous document to stay on.
++            if let Ok(url) = ServoUrl::parse("about:blank") {
++                self.replace_first_load(webview_id, LoadData::new_for_new_unrelated_webview(url));
++            }
++            return;
++        }
++        let Some(webview) = self.webviews.get_mut(&webview_id) else {
++            return;
++        };
++        let pending = webview.remove_pending_changes_for_browsing_context_id(browsing_context_id);
++        for change in pending {
++            self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
++        }
++    }
++
+     #[servo_tracing::instrument(skip_all)]
+     fn handle_abort_load_url_msg(&mut self, webview_id: WebViewId, new_pipeline_id: PipelineId) {
+         let Some(change) = self
+@@ -5137,6 +5218,21 @@ where
+     #[servo_tracing::instrument(skip_all)]
+     fn handle_reload_msg(&mut self, webview_id: WebViewId) {
+         let browsing_context_id = BrowsingContextId::from(webview_id);
++        // What is being loaded is what should be tried again, not the document that it replaces.
++        if let Some(load_data) = self.pending_top_level_load(webview_id) {
++            let Some(browsing_context) = self.browsing_contexts.get(&browsing_context_id) else {
++                return self.replace_first_load(webview_id, load_data);
++            };
++            let pipeline_id = browsing_context.pipeline_id;
++            self.load_url(
++                webview_id,
++                pipeline_id,
++                load_data,
++                NavigationHistoryBehavior::Push,
++                TargetSnapshotParams::default(),
++            );
++            return;
++        }
+         let pipeline_id = match self.browsing_contexts.get(&browsing_context_id) {
+             Some(browsing_context) => browsing_context.pipeline_id,
+             None => {
+@@ -6622,12 +6718,6 @@ where
              }
          }
  
@@ -1015,10 +1259,18 @@ index fcf656b74baa6ef04fd169f5c0ca736c39e69786..00bc1225f19b7faf5d0dd4011327c76a
  
      /// Start the agent-cluster in it's own process.
 diff --git a/components/constellation/tracing.rs b/components/constellation/tracing.rs
-index 9483c5d11239d49ebe48b6e202da103e40bd0e94..e411f5bc02f19f863dde53f32e2e177ed284a465 100644
+index 9483c5d11239d49ebe48b6e202da103e40bd0e94..fb296cbfb6b05da40a759789e7b8616271eca606 100644
 --- a/components/constellation/tracing.rs
 +++ b/components/constellation/tracing.rs
-@@ -84,6 +84,7 @@ mod from_embedder {
+@@ -58,6 +58,7 @@ mod from_embedder {
+                 Self::TickAnimation(..) => target!("TickAnimation"),
+                 Self::WebDriverCommand(..) => target!("WebDriverCommand"),
+                 Self::Reload(..) => target!("Reload"),
++                Self::StopLoading(..) => target!("StopLoading"),
+                 Self::LogEntry(..) => target!("LogEntry"),
+                 Self::NewWebView(..) => target!("NewWebView"),
+                 Self::CloseWebView(..) => target!("CloseWebView"),
+@@ -84,6 +85,7 @@ mod from_embedder {
                  Self::ForwardAccessibilityAction(..) => target!("ForwardAccessibilityAction"),
                  Self::ClearSessionHistory(..) => target!("ClearHistory"),
                  Self::SetNetworkOnlineState(..) => target!("SetNetworkOnlineState"),
@@ -1026,7 +1278,7 @@ index 9483c5d11239d49ebe48b6e202da103e40bd0e94..e411f5bc02f19f863dde53f32e2e177e
                  Self::StoreCacheToDisk(..) => target!("StoreCacheToDisk"),
              }
          }
-@@ -124,7 +125,6 @@ mod from_script {
+@@ -124,7 +126,6 @@ mod from_script {
      impl LogTarget for servo_constellation_traits::ScriptToConstellationMessage {
          fn log_target(&self) -> &'static str {
              match self {
@@ -11180,10 +11432,10 @@ index b0076203e7f71003f1e25cc3058d1d972b14986a..00000000000000000000000000000000
 -}
 diff --git a/components/media/backends/gstreamer/mse.rs b/components/media/backends/gstreamer/mse.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..5b2dd5a3247bd86ce4a63b1a8f1e431c32ffd1c6
+index 0000000000000000000000000000000000000000..7c4dfc517720144395844f00764032062c53a5a9
 --- /dev/null
 +++ b/components/media/backends/gstreamer/mse.rs
-@@ -0,0 +1,2177 @@
+@@ -0,0 +1,2193 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -11221,7 +11473,7 @@ index 0000000000000000000000000000000000000000..5b2dd5a3247bd86ce4a63b1a8f1e431c
 +
 +use crate::output::audio_output;
 +use crate::player::{audio_renderer_sink, count_late_frames};
-+use crate::render::GStreamerRender;
++use crate::render::{Diary, GStreamerRender, give_ahead};
 +
 +const SECOND: i64 = 1_000_000_000;
 +/// Two frames closer than this are part of the same buffered range.
@@ -12992,11 +13244,20 @@ index 0000000000000000000000000000000000000000..5b2dd5a3247bd86ce4a63b1a8f1e431c
 +            if let Some(bus) = shared.pipeline.bus() {
 +                count_late_frames(&bus, &video_renderer);
 +            }
++            // Which one it is tells whether the graphics card does the work.
++            shared.pipeline.connect_deep_element_added(|_, _, element| {
++                if element.is::<gstreamer_video::VideoDecoder>()
++                    && let Some(factory) = element.factory()
++                {
++                    eprintln!("media: video decoded by {}", factory.name());
++                }
++            });
 +            let show = {
 +                let render = render.clone();
 +                let shared = Arc::downgrade(&shared);
 +                let video_renderer = Arc::downgrade(&video_renderer);
-+                move |sample: gstreamer::Sample| {
++                let diary = Arc::new(Mutex::new(Diary::new()));
++                move |sink: &gstreamer_app::AppSink, sample: gstreamer::Sample| {
 +                    let frame = render
 +                        .lock()
 +                        .unwrap()
@@ -13007,7 +13268,14 @@ index 0000000000000000000000000000000000000000..5b2dd5a3247bd86ce4a63b1a8f1e431c
 +                    else {
 +                        return Err(gstreamer::FlowError::Flushing);
 +                    };
-+                    video_renderer.lock().unwrap().render(frame);
++                    let size = (frame.get_width(), frame.get_height());
++                    let delay = {
++                        let mut video_renderer = video_renderer.lock().unwrap();
++                        video_renderer.render(frame);
++                        video_renderer.delay()
++                    };
++                    give_ahead(sink, delay);
++                    diary.lock().unwrap().frame(size.0, size.1, delay);
 +                    shared.notify(PlayerEvent::VideoFrameUpdated);
 +                    Ok(gstreamer::FlowSuccess::Ok)
 +                }
@@ -13017,11 +13285,11 @@ index 0000000000000000000000000000000000000000..5b2dd5a3247bd86ce4a63b1a8f1e431c
 +                    .new_preroll({
 +                        let show = show.clone();
 +                        move |sink| {
-+                            show(sink.pull_preroll().map_err(|_| gstreamer::FlowError::Eos)?)
++                            show(sink, sink.pull_preroll().map_err(|_| gstreamer::FlowError::Eos)?)
 +                        }
 +                    })
 +                    .new_sample(move |sink| {
-+                        show(sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?)
++                        show(sink, sink.pull_sample().map_err(|_| gstreamer::FlowError::Eos)?)
 +                    })
 +                    .build(),
 +            );
@@ -14074,7 +14342,7 @@ index 0000000000000000000000000000000000000000..32fdb56049d295dc38ba3de79d6ddc15
 +    glib::Object::new::<ServoAudioOutput>().upcast()
 +}
 diff --git a/components/media/backends/gstreamer/player.rs b/components/media/backends/gstreamer/player.rs
-index ada73d585e2884a4c788e8d145c33673cd6a19c0..5b0cc227e18171a72bfe2b5705cfdd21203d479e 100644
+index ada73d585e2884a4c788e8d145c33673cd6a19c0..64d6be9808d97d9e9a456fbd9c080187da4c6130 100644
 --- a/components/media/backends/gstreamer/player.rs
 +++ b/components/media/backends/gstreamer/player.rs
 @@ -3,6 +3,7 @@
@@ -14085,7 +14353,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..5b0cc227e18171a72bfe2b5705cfdd21
  use std::ops::Range;
  use std::sync::atomic::{AtomicBool, Ordering};
  use std::sync::mpsc::{self, Sender};
-@@ -27,12 +28,10 @@ use servo_media_player::video::VideoFrameRenderer;
+@@ -27,13 +28,11 @@ use servo_media_player::video::VideoFrameRenderer;
  use servo_media_player::{
      PlaybackState, Player, PlayerError, PlayerEvent, SeekLock, SeekLockMsg, StreamType,
  };
@@ -14096,10 +14364,12 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..5b0cc227e18171a72bfe2b5705cfdd21
 -use super::BACKEND_BASE_TIME;
 -use crate::media_stream::GStreamerMediaStream;
 -use crate::media_stream_source::{ServoMediaStreamSrc, register_servo_media_stream_src};
+-use crate::render::GStreamerRender;
 +use crate::output::audio_output;
- use crate::render::GStreamerRender;
++use crate::render::{GStreamerRender, give_ahead};
  use crate::source::{ServoSrc, register_servo_src};
  
+ const DEFAULT_MUTED: bool = false;
 @@ -111,17 +110,9 @@ fn metadata_from_media_info(media_info: &gstreamer_play::PlayMediaInfo) -> Resul
      })
  }
@@ -14358,7 +14628,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..5b0cc227e18171a72bfe2b5705cfdd21
                  register_servo_src().map_err(|error| {
                      PlayerError::Backend(format!("servosrc registration error: {error:?}"))
                  })?;
-@@ -849,14 +843,21 @@ impl GStreamerPlayer {
+@@ -849,21 +843,37 @@ impl GStreamerPlayer {
          });
  
          if let Some(video_renderer) = self.video_renderer.clone() {
@@ -14371,16 +14641,51 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..5b0cc227e18171a72bfe2b5705cfdd21
                  let render = self.render.clone();
                  let observer = self.observer.clone();
                  let weak_video_renderer = Arc::downgrade(&video_renderer);
+-
+-                move |sample: gstreamer::Sample| {
 +                let is_dropped = self.is_dropped.clone();
- 
-                 move |sample: gstreamer::Sample| {
++                // What comes from a camera or a call has no sound to follow.
++                let live = matches!(inner.lock().unwrap().stream_type, StreamType::Stream);
++
++                move |sink: &gstreamer_app::AppSink, sample: gstreamer::Sample| {
 +                    if is_dropped.load(Ordering::SeqCst) {
 +                        return Err(gstreamer::FlowError::Flushing);
 +                    }
                      let Some(frame) = render.lock().unwrap().get_frame_from_sample(sample) else {
                          return Err(gstreamer::FlowError::Error);
                      };
-@@ -916,7 +917,7 @@ impl GStreamerPlayer {
+ 
+                     match weak_video_renderer.upgrade() {
+                         Some(video_renderer) => {
+-                            video_renderer.lock().unwrap().render(frame);
++                            let delay = {
++                                let mut video_renderer = video_renderer.lock().unwrap();
++                                video_renderer.render(frame);
++                                video_renderer.delay()
++                            };
++                            if !live {
++                                give_ahead(sink, delay);
++                            }
+                         },
+                         _ => {
+                             return Err(gstreamer::FlowError::Flushing);
+@@ -882,6 +892,7 @@ impl GStreamerPlayer {
+                         let render_sample = render_sample.clone();
+                         move |video_sink| {
+                             render_sample(
++                                video_sink,
+                                 video_sink
+                                     .pull_preroll()
+                                     .map_err(|_| gstreamer::FlowError::Eos)?,
+@@ -890,6 +901,7 @@ impl GStreamerPlayer {
+                     })
+                     .new_sample(move |video_sink| {
+                         render_sample(
++                            video_sink,
+                             video_sink
+                                 .pull_sample()
+                                 .map_err(|_| gstreamer::FlowError::Eos)?,
+@@ -916,7 +928,7 @@ impl GStreamerPlayer {
                  let inner_clone = weak_inner.upgrade()?;
                  let mut inner = inner_clone.lock().unwrap();
                  let source = match inner.stream_type {
@@ -14389,7 +14694,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..5b0cc227e18171a72bfe2b5705cfdd21
                          let servosrc = source
                              .dynamic_cast::<ServoSrc>()
                              .expect("Source element is expected to be a ServoSrc!");
-@@ -985,16 +986,6 @@ impl GStreamerPlayer {
+@@ -985,16 +997,6 @@ impl GStreamerPlayer {
  
                          PlayerSource::Seekable(servosrc)
                      },
@@ -14406,7 +14711,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..5b0cc227e18171a72bfe2b5705cfdd21
                  };
  
                  inner.set_src(source);
-@@ -1084,7 +1075,10 @@ impl Player for GStreamerPlayer {
+@@ -1084,7 +1086,10 @@ impl Player for GStreamerPlayer {
      inner_player_proxy_getter!(volume, f64, DEFAULT_VOLUME);
      inner_player_proxy_getter!(buffered, Vec<Range<f64>>, DEFAULT_TIME_RANGES);
      inner_player_proxy_getter!(seekable, Vec<Range<f64>>, DEFAULT_TIME_RANGES);
@@ -14418,7 +14723,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..5b0cc227e18171a72bfe2b5705cfdd21
      inner_player_proxy!(set_audio_track, stream_index, i32, enabled, bool);
      inner_player_proxy!(set_video_track, stream_index, i32, enabled, bool);
  
-@@ -1140,21 +1134,33 @@ impl Drop for GStreamerPlayer {
+@@ -1140,21 +1145,33 @@ impl Drop for GStreamerPlayer {
                  tx_ack,
              });
          let _ = rx_ack.recv();
@@ -14465,7 +14770,7 @@ index ada73d585e2884a4c788e8d145c33673cd6a19c0..5b0cc227e18171a72bfe2b5705cfdd21
              // This code below can be reverted once we ensure we are using the
              // code at
              // https://gitlab.freedesktop.org/gstreamer/gstreamer/-/merge_requests/13022
-@@ -1164,17 +1170,18 @@ impl Drop for GStreamerPlayer {
+@@ -1164,17 +1181,18 @@ impl Drop for GStreamerPlayer {
              }
              // Let's ensure the safety we claim above.
              let unique = Arc::try_unwrap(inner).is_ok();
@@ -14576,10 +14881,18 @@ index b9ac9c700593f240599bd83a137a8f548e22679b..d395c1a312244cbc400411ac2ac97c78
  
          if has_element_for_media_type(&audio_decoder_factories, "audio/x-speex") {
 diff --git a/components/media/backends/gstreamer/render.rs b/components/media/backends/gstreamer/render.rs
-index 1da16df270e1c3b2f2899c54299375942ae8770e..4f1ab2d5d682000f105a8c547d34495b8568ad27 100644
+index 1da16df270e1c3b2f2899c54299375942ae8770e..288d63562f6e88fd842de38b9c5767e691c9a7cc 100644
 --- a/components/media/backends/gstreamer/render.rs
 +++ b/components/media/backends/gstreamer/render.rs
-@@ -106,6 +106,31 @@ impl Buffer for GStreamerBuffer {
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::sync::Arc;
++use std::time::{Duration, Instant};
+ 
+ use glib::prelude::*;
+ use gstreamer_video::prelude::*;
+@@ -106,6 +107,31 @@ impl Buffer for GStreamerBuffer {
      }
  }
  
@@ -14611,7 +14924,7 @@ index 1da16df270e1c3b2f2899c54299375942ae8770e..4f1ab2d5d682000f105a8c547d34495b
  #[derive(MallocSizeOf)]
  pub struct GStreamerRender {
      #[ignore_malloc_size_of = "External Type"]
-@@ -131,27 +156,7 @@ impl GStreamerRender {
+@@ -131,27 +157,7 @@ impl GStreamerRender {
          if let Some(render) = self.render.as_ref() {
              render.build_frame(sample)
          } else {
@@ -14640,7 +14953,7 @@ index 1da16df270e1c3b2f2899c54299375942ae8770e..4f1ab2d5d682000f105a8c547d34495b
          }
      }
  
-@@ -159,7 +164,11 @@ impl GStreamerRender {
+@@ -159,7 +165,11 @@ impl GStreamerRender {
          &self,
          pipeline: &gstreamer::Element,
      ) -> Result<gstreamer_app::AppSink, PlayerError> {
@@ -14648,10 +14961,71 @@ index 1da16df270e1c3b2f2899c54299375942ae8770e..4f1ab2d5d682000f105a8c547d34495b
 +        // a slow computer shows all of them, later and later. One each second is always shown.
          let appsink = gstreamer::ElementFactory::make("appsink")
 +            .property("qos", true)
-+            .property("max-lateness", 50_000_000i64)
++            .property("max-lateness", MAX_LATENESS.as_nanos() as i64)
              .build()
              .map_err(|error| PlayerError::Backend(format!("appsink creation failed: {error:?}")))?
              .downcast::<gstreamer_app::AppSink>()
+@@ -181,6 +191,60 @@ impl GStreamerRender {
+     }
+ }
+ 
++/// A frame is late after this, and is not shown.
++const MAX_LATENESS: Duration = Duration::from_millis(50);
++/// What passes since a frame is painted until the screen shows it.
++const SCREEN: Duration = Duration::from_millis(12);
++/// The most that frames are given before their time.
++const MAX_AHEAD: Duration = Duration::from_millis(150);
++
++/// Give the frames before their time, as much as it takes to see them. The sound already
++/// compensates what its output takes, so without this the image is always behind it.
++pub(crate) fn give_ahead(sink: &gstreamer_app::AppSink, delay: Duration) {
++    if delay.is_zero() {
++        return;
++    }
++    let ahead = (delay + SCREEN).min(MAX_AHEAD);
++    let wanted = -(ahead.as_nanos() as i64);
++    if (sink.property::<i64>("ts-offset") - wanted).abs() < 4_000_000 {
++        return;
++    }
++    // This counts from the new time.
++    sink.set_property("max-lateness", (MAX_LATENESS + ahead).as_nanos() as i64);
++    sink.set_property("ts-offset", wanted);
++}
++
++/// Leave a note from time to time of how the video goes, to know what happens in computers that
++/// are not here.
++pub(crate) struct Diary {
++    since: Instant,
++    frames: u32,
++}
++
++impl Diary {
++    pub(crate) fn new() -> Self {
++        Self {
++            since: Instant::now(),
++            frames: 0,
++        }
++    }
++
++    pub(crate) fn frame(&mut self, width: i32, height: i32, delay: Duration) {
++        const EVERY: Duration = Duration::from_secs(20);
++        self.frames += 1;
++        let elapsed = self.since.elapsed();
++        if elapsed < EVERY {
++            return;
++        }
++        eprintln!(
++            "media: video {width}x{height}, {:.1} frames/s, seen after {} ms",
++            self.frames as f64 / elapsed.as_secs_f64(),
++            delay.as_millis()
++        );
++        *self = Self::new();
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
 diff --git a/components/media/backends/gstreamer/rtp.rs b/components/media/backends/gstreamer/rtp.rs
 new file mode 100644
 index 0000000000000000000000000000000000000000..fd4711c4aef519e2493f7acca368d3cd0df31a67
@@ -18389,13 +18763,27 @@ index 10eac6468648e2303f134bd8a90558b2994fcaf1..45e9b4a73889ec2d6c312435f50ca339
 +    fn set_source_ended(&self, _ended: bool) {}
  }
 diff --git a/components/media/player/video.rs b/components/media/player/video.rs
-index 9fe31023fef2d0a45564df475dd58c84412bce10..13b2b5fc97c51246e981288e8dc5e0fe77101062 100644
+index 9fe31023fef2d0a45564df475dd58c84412bce10..74209b2e00683cb7b7ab49b8a0158160ff7b73a0 100644
 --- a/components/media/player/video.rs
 +++ b/components/media/player/video.rs
-@@ -74,4 +74,7 @@ impl VideoFrame {
+@@ -3,6 +3,7 @@
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+ use std::sync::Arc;
++use std::time::Duration;
+ 
+ use malloc_size_of::MallocSizeOf;
+ use malloc_size_of_derive::MallocSizeOf;
+@@ -74,4 +75,13 @@ impl VideoFrame {
  
  pub trait VideoFrameRenderer: Send + MallocSizeOf + 'static {
      fn render(&mut self, frame: VideoFrame);
++
++    /// How long it takes to see a frame since it is given to this. Whoever gives them has to do
++    /// it that much before their time, or the image will be behind the sound.
++    fn delay(&self) -> Duration {
++        Duration::ZERO
++    }
 +
 +    /// There were other frames, but it was too late to give them to this.
 +    fn add_late_frames(&mut self, _count: u32) {}
@@ -22934,7 +23322,7 @@ index fd4e3e6c07f7c5ac01713691cf9e3ec3e50a8ee8..e3506129ff93ec30c59d5b54dc8414ab
  servo-base = { workspace = true }
  servo-config = { workspace = true }
 diff --git a/components/net/connector.rs b/components/net/connector.rs
-index d13b910a3dbc5142400b2be4944ababe7babe9bb..cb46c7102733a5806a86bd2b62e672b9f4cf8246 100644
+index d13b910a3dbc5142400b2be4944ababe7babe9bb..1350d2c38f0502a6a81b3735e247be474db0a8f1 100644
 --- a/components/net/connector.rs
 +++ b/components/net/connector.rs
 @@ -36,6 +36,7 @@ use tower::Service;
@@ -22945,7 +23333,25 @@ index d13b910a3dbc5142400b2be4944ababe7babe9bb..cb46c7102733a5806a86bd2b62e672b9
  
  pub const BUF_SIZE: usize = 32768;
  
-@@ -104,19 +105,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
+@@ -53,7 +54,16 @@ impl ServoHttpConnector {
+     fn new() -> ServoHttpConnector {
+         let mut inner = HyperHttpConnector::new();
+         inner.enforce_http(false);
+-        inner.set_happy_eyeballs_timeout(None);
++        // If the first address of a host does not answer, there is no need to wait for it to fail.
++        inner.set_happy_eyeballs_timeout(Some(Duration::from_millis(300)));
++        // Networks can lose a connection without telling anybody, and then it would be reused, and
++        // waited for, during many minutes.
++        inner.set_nodelay(true);
++        inner.set_keepalive(Some(Duration::from_secs(10)));
++        inner.set_keepalive_interval(Some(Duration::from_secs(3)));
++        inner.set_keepalive_retries(Some(3));
++        #[cfg(target_os = "linux")]
++        inner.set_tcp_user_timeout(Some(Duration::from_secs(12)));
+         inner.set_connect_timeout(Some(Duration::from_secs(pref!(network_connection_timeout))));
+         ServoHttpConnector { inner }
+     }
+@@ -104,19 +114,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
  
  #[derive(Clone)]
  pub struct InstrumentedConnector<T> {
@@ -22967,7 +23373,7 @@ index d13b910a3dbc5142400b2be4944ababe7babe9bb..cb46c7102733a5806a86bd2b62e672b9
  }
  
  pub struct InstrumentedStream<T> {
-@@ -274,7 +264,7 @@ where
+@@ -274,7 +273,7 @@ where
  
  impl<T> Service<Destination> for InstrumentedConnector<T>
  where
@@ -22976,7 +23382,7 @@ index d13b910a3dbc5142400b2be4944ababe7babe9bb..cb46c7102733a5806a86bd2b62e672b9
      T::Response: Connection + hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
      T::Future: Send + 'static,
      T::Error: Into<BoxError>,
-@@ -290,9 +280,32 @@ where
+@@ -290,9 +289,32 @@ where
      }
  
      fn call(&mut self, dst: Destination) -> Self::Future {
@@ -23011,7 +23417,7 @@ index d13b910a3dbc5142400b2be4944ababe7babe9bb..cb46c7102733a5806a86bd2b62e672b9
              Ok(InstrumentedStream::from_maybe_https_stream(stream))
          })
      }
-@@ -369,6 +382,15 @@ pub fn create_tls_config(
+@@ -369,6 +391,15 @@ pub fn create_tls_config(
      ignore_certificate_errors: bool,
      override_manager: CertificateErrorOverrideManager,
  ) -> TlsConfig {
@@ -23027,7 +23433,7 @@ index d13b910a3dbc5142400b2be4944ababe7babe9bb..cb46c7102733a5806a86bd2b62e672b9
      let verifier = CertificateVerificationOverrideVerifier::new(
          ca_certificates,
          ignore_certificate_errors,
-@@ -376,10 +398,17 @@ pub fn create_tls_config(
+@@ -376,10 +407,17 @@ pub fn create_tls_config(
      );
      // TODO: After <https://github.com/rustls/rustls-platform-verifier/pull/204> is merged,
      // `dangerous` can be removed.
@@ -23049,7 +23455,7 @@ index d13b910a3dbc5142400b2be4944ababe7babe9bb..cb46c7102733a5806a86bd2b62e672b9
  }
  
  #[derive(Clone)]
-@@ -562,6 +591,10 @@ impl rustls::client::danger::ServerCertVerifier for CertificateVerificationOverr
+@@ -562,6 +600,10 @@ impl rustls::client::danger::ServerCertVerifier for CertificateVerificationOverr
              Err(error) => error,
          };
  
@@ -23060,7 +23466,7 @@ index d13b910a3dbc5142400b2be4944ababe7babe9bb..cb46c7102733a5806a86bd2b62e672b9
          if self.ignore_certificate_errors {
              warn!("Ignoring certficate error: {error:?}");
              return Ok(rustls::client::danger::ServerCertVerified::assertion());
-@@ -667,13 +700,20 @@ impl Service<Destination> for ProxyConnector {
+@@ -667,13 +709,20 @@ impl Service<Destination> for ProxyConnector {
  
  pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
  
@@ -23088,7 +23494,17 @@ index d13b910a3dbc5142400b2be4944ababe7babe9bb..cb46c7102733a5806a86bd2b62e672b9
  
      Client::builder(TokioExecutor {})
          .http1_title_case_headers(true)
-@@ -688,5 +728,5 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+@@ -681,6 +730,9 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+         .http2_max_header_list_size(HTTP2_MAX_HEADER_LIST_SIZE)
+         // This is necessary to allow hyper to perform various background tasks for HTTP/2.
+         .timer(TokioTimer::new())
++        // The same as in the connector, but it also finds the servers that do not answer.
++        .http2_keep_alive_interval(Duration::from_secs(8))
++        .http2_keep_alive_timeout(Duration::from_secs(8))
+         // This is necessary for hyper to reap unused idle keep-alive connections.
+         .pool_timer(TokioTimer::new())
+         // Other browsers control the maximum connections per host, tyipcally set to 6, but hyper
+@@ -688,5 +740,5 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
          // limit controls the maximum idle connections per host, which we still don't want to grow
          // without bound.
          .pool_max_idle_per_host(6)
@@ -23177,19 +23593,74 @@ index fc74d8b1428eba1b6151bd2bdb6afe8a70552bfd..c339fcd372bd8596032981c5b6181c33
  
          // Step 11
          if let Some(old_cookie) = &old_cookie {
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+index 12b3b0b9fbda8cf97afac09bc4bd860f5f2fa819..94207a2863d953dba3c2f9109fe928a92b8c3397 100644
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
+ use servo_base::generic_channel::CallbackSetter;
+ use servo_base::id::PipelineId;
+ use servo_url::{Host, ImmutableOrigin, ServoUrl};
+-use tokio::sync::Mutex as TokioMutex;
++use tokio::sync::{Mutex as TokioMutex, Notify};
+ use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender};
+ 
+ use crate::connector::CACertificates;
+@@ -117,6 +117,7 @@ pub struct FetchContext {
+ #[derive(Default)]
+ pub struct CancellationListener {
+     cancelled: AtomicBool,
++    notify: Notify,
+ }
+ 
+ impl CancellationListener {
+@@ -125,7 +126,21 @@ impl CancellationListener {
+     }
+ 
+     pub(crate) fn cancel(&self) {
+-        self.cancelled.store(true, Ordering::Relaxed)
++        self.cancelled.store(true, Ordering::Release);
++        self.notify.notify_waiters();
++    }
++
++    /// Wait until the fetch is cancelled. A server that goes quiet sends nothing that would give
++    /// the chance to check, so everything that waits for the network should wait for this too.
++    pub(crate) async fn wait(&self) {
++        loop {
++            // This has to exist before the check, to not miss a notification in between.
++            let notified = self.notify.notified();
++            if self.cancelled.load(Ordering::Acquire) {
++                return;
++            }
++            notified.await;
++        }
+     }
+ }
+ 
 diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
-index cd37583373b575aae5ad2566cdc9c6743a427388..e0b31d3ed764fabf9495449bb8f1b5a4f08ac2fd 100644
+index cd37583373b575aae5ad2566cdc9c6743a427388..0619c9df78e659b4e102369c8dbd22d9b7480fb6 100644
 --- a/components/net/http_loader.rs
 +++ b/components/net/http_loader.rs
-@@ -103,6 +103,7 @@ use crate::http_cache::{
+@@ -96,13 +96,17 @@ use crate::embedder::NetToEmbedderMsg;
+ use crate::fetch::cors_cache::CorsCache;
+ use crate::fetch::fetch_params::FetchParams;
+ use crate::fetch::headers::{SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser};
+-use crate::fetch::methods::{Data, DoneChannel, FetchContext, Target, fetch, main_fetch};
++use crate::fetch::methods::{
++    CancellationListener, Data, DoneChannel, FetchContext, Target, fetch, main_fetch,
++};
+ use crate::hsts::HstsList;
+ use crate::http_cache::{
+     CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
      invalidate_cached_resources, refresh,
  };
  use crate::resource_thread::{AuthCache, AuthCacheEntry};
 +use crate::service_worker::ServiceWorkers;
++use crate::waiting::Waiting;
  use crate::websocket_loader::start_websocket;
  
  #[cfg(feature = "devtools")]
-@@ -132,6 +133,7 @@ pub struct HttpState {
+@@ -132,6 +136,7 @@ pub struct HttpState {
      pub client: ServoClient,
      pub override_manager: CertificateErrorOverrideManager,
      pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
@@ -23197,7 +23668,7 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..e0b31d3ed764fabf9495449bb8f1b5a4
  }
  
  impl HttpState {
-@@ -203,9 +205,9 @@ pub(crate) fn set_default_accept(request: &mut Request) {
+@@ -203,9 +208,9 @@ pub(crate) fn set_default_accept(request: &mut Request) {
              Destination::Document | Destination::Frame | Destination::IFrame => {
                  DOCUMENT_ACCEPT_HEADER_VALUE
              },
@@ -23210,7 +23681,92 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..e0b31d3ed764fabf9495449bb8f1b5a4
              Destination::Json => HeaderValue::from_static("application/json,*/*;q=0.5"),
              Destination::Style => HeaderValue::from_static("text/css,*/*;q=0.1"),
              Destination::Text => HeaderValue::from_static("text/plain,*/*;q=0.5"),
-@@ -901,53 +903,23 @@ pub(crate) async fn http_fetch(
+@@ -529,6 +534,50 @@ fn log_fetch_terminated_send_failure(terminated_with_error: bool, context: &str)
+ 
+ const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
+ 
++/// How long to wait for a server before writing it down.
++const SLOW_RESPONSE: std::time::Duration = std::time::Duration::from_secs(20);
++
++/// Make a request. If the connection turns out to be dead, make it again with another one: when
++/// the network changes, or the computer wakes up, all of them are.
++async fn request_with_patience(
++    client: &ServoClient,
++    request: HyperRequest<crate::connector::BoxedBody>,
++    can_retry: bool,
++) -> Result<HyperResponse<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
++    let host = request.uri().host().unwrap_or_default().to_owned();
++    let again = can_retry.then(|| {
++        let mut again = HyperRequest::new(
++            http_body_util::Empty::new()
++                .map_err(|_| unreachable!())
++                .boxed(),
++        );
++        *again.method_mut() = request.method().clone();
++        *again.uri_mut() = request.uri().clone();
++        *again.headers_mut() = request.headers().clone();
++        again
++    });
++    let response = patiently(client.request(request), &host).await;
++    match (response, again) {
++        (Err(error), Some(again)) if !error.is_connect() => {
++            eprintln!("net: the connection with {host} was lost, trying again: {error:?}");
++            patiently(client.request(again), &host).await
++        },
++        (response, _) => response,
++    }
++}
++
++/// Wait for something, leaving a note if it takes too long. Otherwise, a page that never loads
++/// leaves no trace.
++async fn patiently<F: std::future::Future>(future: F, host: &str) -> F::Output {
++    let _waiting = Waiting::new(Some(host), "network");
++    let mut future = std::pin::pin!(future);
++    if let Ok(output) = tokio::time::timeout(SLOW_RESPONSE, &mut future).await {
++        return output;
++    }
++    eprintln!("net: no answer from {host} in {SLOW_RESPONSE:?}");
++    future.await
++}
++
+ #[servo_tracing::instrument(skip_all, fields(url=url.as_str()))]
+ /// This sets up the callback infrastructure to send body frames to `body_sender` and fires the client request.
+ async fn obtain_response(
+@@ -565,6 +614,9 @@ async fn obtain_response(
+     // https://url.spec.whatwg.org/#percent-encoded-bytes
+     let encoded_url = utf8_percent_encode(url.as_str(), FRAGMENT).to_string();
+ 
++    // Requests that do not change anything in the server can be made again.
++    let can_retry = body_sender.is_none() &&
++        matches!(*method, http::Method::GET | http::Method::HEAD);
+     let request = if let Some(chunk_requester) = body_sender {
+         let (sink, stream) = if source_is_null {
+             // Step 4.2 of https://fetch.spec.whatwg.org/#concept-http-network-fetch
+@@ -609,7 +661,12 @@ async fn obtain_response(
+                             body.extend_from_slice(&bytes);
+                         },
+                         Some(BodyChunk::Done) => break,
+-                        None => warn!("Failed to read all chunks from request body."),
++                        // Whoever was sending it has gone away, for example with its page.
++                        None => {
++                            return Err(request_body_stream_closed_error(
++                                "read all the chunks from the request body",
++                            ));
++                        },
+                     }
+                 }
+                 Full::new(body.into()).map_err(|_| unreachable!()).boxed()
+@@ -678,8 +735,7 @@ async fn obtain_response(
+         .timing_info
+         .set_attribute(ResourceAttribute::RequestStart);
+ 
+-    let client_future = client
+-        .request(request)
++    let client_future = request_with_patience(client, request, can_retry)
+         .and_then(move |res| {
+             // TODO(#21271) response_start: immediately after receiving first byte of response
+             #[cfg(feature = "devtools")]
+@@ -901,53 +957,23 @@ pub(crate) async fn http_fetch(
  
      // Step 3. If request’s service-workers mode is "all", then
      if request.service_workers_mode == ServiceWorkersMode::All {
@@ -23277,6 +23833,183 @@ index cd37583373b575aae5ad2566cdc9c6743a427388..e0b31d3ed764fabf9495449bb8f1b5a4
      if response.is_none() {
          // Step 4.1. If makeCORSPreflight is true and one of these conditions is true:
          if cors_preflight_flag {
+@@ -1709,7 +1735,24 @@ async fn http_network_or_cache_fetch(
+         // we must wait for it to finish in case it is still receiving from the network.
+         // Note: this means only the fetch from which the original network response originated
+         // will be able to stream it; all others receive a cached response in one chunk.
+-        wait_for_inflight_requests(done_chan, &mut response).await;
++        match wait_for_inflight_requests(done_chan, &mut response, &context.cancellation_listener)
++            .await
++        {
++            Inflight::Done => {},
++            Inflight::Cancelled => return Response::network_error(NetworkError::LoadCancelled),
++            Inflight::OriginalCancelled => {
++                // The fetch that was filling the cache will never finish. What it left can not be
++                // used, so this goes to the network.
++                return http_network_or_cache_fetch(
++                    fetch_params,
++                    authentication_fetch_flag,
++                    cors_flag,
++                    done_chan,
++                    context,
++                )
++                .await;
++            },
++        }
+     }
+ 
+     let http_request = &mut http_fetch_params.request;
+@@ -1883,7 +1926,9 @@ async fn block_for_cache_ready<'a>(
+     response: &mut Option<Response>,
+ ) -> CachedResourcesOrGuard<'a> {
+     let entry_key = CacheKey::new(http_request);
++    let waiting = Waiting::new(http_request.current_url().host_str(), "cache");
+     let guard_result = context.state.http_cache.get_or_guard(entry_key).await;
++    drop(waiting);
+ 
+     match guard_result {
+         CachedResourcesOrGuard::Guard(_) => {
+@@ -2004,21 +2049,48 @@ fn spawn_stale_while_revalidate(
+     });
+ }
+ 
++/// How the wait for a response that another fetch is putting in the cache has ended.
++enum Inflight {
++    Done,
++    /// The fetch that was waiting has been cancelled.
++    Cancelled,
++    /// The fetch that everybody was waiting for has been cancelled or cut short.
++    OriginalCancelled,
++}
++
+ /// Wait for a cached response from channel.
+ /// Happens when a fetch gets a cache hit, and the resource is pending completion from the network.
+-async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut Option<Response>) {
++async fn wait_for_inflight_requests(
++    done_chan: &mut DoneChannel,
++    response: &mut Option<Response>,
++    cancellation_listener: &CancellationListener,
++) -> Inflight {
++    let mut result = Inflight::Done;
+     if let Some(ref mut ch) = *done_chan {
+         // The cache constructed a response with a body of ResponseBody::Receiving.
+         // We wait for the response in the cache to "finish",
+         // with a body of either Done or Cancelled.
+         assert!(response.is_some());
++        let host = response
++            .as_ref()
++            .and_then(|response| response.url())
++            .and_then(|url| url.host_str());
++        let _waiting = Waiting::new(host, "another request");
+ 
+         loop {
+-            match ch.1.recv().await {
++            let data = tokio::select! {
++                data = ch.1.recv() => data,
++                _ = cancellation_listener.wait() => {
++                    result = Inflight::Cancelled;
++                    break;
++                },
++            };
++            match data {
+                 Some(Data::ContentLength(_)) | Some(Data::Payload(_)) | Some(Data::Error(_)) => {},
+                 Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
+                 Some(Data::Cancelled) => {
+                     // The response was cancelled while the fetch was ongoing.
++                    result = Inflight::OriginalCancelled;
+                     break;
+                 },
+                 None => panic!("HTTP cache should always send Done or Cancelled"),
+@@ -2027,6 +2099,7 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut
+     }
+     // Set done_chan back to None, it's cache-related usefulness ends here.
+     *done_chan = None;
++    result
+ }
+ 
+ /// <https://fetch.spec.whatwg.org/#cross-origin-resource-policy-check>
+@@ -2291,7 +2364,11 @@ async fn http_network_fetch(
+             );
+ 
+             // This will only get the headers, the body is read later
+-            let (response_stream, msg) = match response_future.await {
++            let result = tokio::select! {
++                result = response_future => result,
++                _ = context.cancellation_listener.wait() => Err(NetworkError::LoadCancelled),
++            };
++            let (response_stream, msg) = match result {
+                 Ok(wrapped_response) => wrapped_response,
+                 Err(error) => return Response::network_error(error),
+             };
+@@ -2366,6 +2443,8 @@ async fn http_network_fetch(
+ 
+     let cancellation_listener = context.cancellation_listener.clone();
+     if cancellation_listener.cancelled() {
++        // Nobody will send anything through this.
++        *done_chan = None;
+         return Response::network_error(NetworkError::LoadCancelled);
+     }
+ 
+@@ -2386,6 +2465,14 @@ async fn http_network_fetch(
+ 
+     let done_sender2 = done_sender.clone();
+     let done_sender3 = done_sender.clone();
++    let done_sender4 = done_sender.clone();
++    let cancellation_listener2 = cancellation_listener.clone();
++    let response_body4 = response_body.clone();
++    let (aborted, aborted2, aborted3) = (
++        response.aborted.clone(),
++        response.aborted.clone(),
++        response.aborted.clone(),
++    );
+     let timing_ptr2 = fetch_params.timing_info.clone();
+     let timing_ptr3 = fetch_params.timing_info.clone();
+     let url1 = request.url();
+@@ -2415,11 +2502,11 @@ async fn http_network_fetch(
+     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
+     let response_body2 = response_body.clone();
+ 
+-    spawn_task(
+-        response_stream
++    let receive_body = response_stream
+             .into_body()
+             .try_fold(response_body, move |response_body_accumulator, chunk| {
+                 if cancellation_listener.cancelled() {
++                    aborted.store(true, Ordering::Release);
+                     *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
+                     let _ = done_sender.send(Data::Cancelled);
+                     return future::ready(Err(std::io::Error::new(
+@@ -2478,6 +2565,8 @@ async fn http_network_fetch(
+                     *body = ResponseBody::Done(vec![]);
+                 }
+                 debug!("finished response for {:?}", url2);
++                // What has arrived is incomplete: the page can have it, but it must not be reused.
++                aborted2.store(true, Ordering::Release);
+                 let mut body = response_body2.lock();
+                 let completed_body = match *body {
+                     ResponseBody::Receiving(ref mut body) => std::mem::take(body),
+@@ -2486,8 +2575,19 @@ async fn http_network_fetch(
+                 *body = ResponseBody::Done(completed_body);
+                 timing_ptr3.set_attribute(ResourceAttribute::ResponseEnd);
+                 let _ = done_sender3.send(Data::Done);
+-            }),
+-    );
++            });
++    spawn_task(async move {
++        tokio::select! {
++            _ = receive_body => {},
++            _ = cancellation_listener2.wait() => {
++                // The rest may never come. Whoever is waiting for this response in the cache
++                // has to know that it will not be complete.
++                aborted3.store(true, Ordering::Release);
++                *response_body4.lock() = ResponseBody::Done(vec![]);
++                let _ = done_sender4.send(Data::Cancelled);
++            },
++        }
++    });
+ 
+     // TODO these substeps aren't possible yet
+     // Substep 1
 diff --git a/components/net/image_cache.rs b/components/net/image_cache.rs
 index 825fd21e7c09556f476d044a6316000eef0c3de9..3ac8b7de06e6dac167f6305afeaafe638cff773b 100644
 --- a/components/net/image_cache.rs
@@ -23369,10 +24102,10 @@ index 825fd21e7c09556f476d044a6316000eef0c3de9..3ac8b7de06e6dac167f6305afeaafe63
      }
  
 diff --git a/components/net/lib.rs b/components/net/lib.rs
-index c5ca178e897315d341daf724ea7da972cf5beb97..98e5b971b3304e0704a9733e3c26f2fabf408661 100644
+index c5ca178e897315d341daf724ea7da972cf5beb97..8e9f815057a87b91d60e73be254de25ef367a35e 100644
 --- a/components/net/lib.rs
 +++ b/components/net/lib.rs
-@@ -22,6 +22,8 @@ pub mod local_directory_listing;
+@@ -22,9 +22,12 @@ pub mod local_directory_listing;
  pub mod protocols;
  pub mod request_interceptor;
  pub mod resource_thread;
@@ -23381,6 +24114,19 @@ index c5ca178e897315d341daf724ea7da972cf5beb97..98e5b971b3304e0704a9733e3c26f2fa
  pub mod subresource_integrity;
  #[cfg(feature = "test-util")]
  pub mod test_util;
++mod waiting;
+ mod websocket_loader;
+ 
+ /// An implementation of the [Fetch specification](https://fetch.spec.whatwg.org/)
+@@ -35,6 +38,8 @@ pub mod fetch {
+     pub mod methods;
+ }
+ 
++pub use waiting::waiting_requests;
++
+ /// A module for re-exports of items used in unit tests.
+ pub mod test {
+     pub use crate::decoder::{BodyStreamError, DECODER_BUFFER_SIZE, map_decode_error};
 diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
 index f08be2be5542c92889d3ed50a44fbe5c8aabf140..5974aa6705861e6eba4d29b991406f0888d61929 100644
 --- a/components/net/resource_thread.rs
@@ -23898,15 +24644,17 @@ index 0000000000000000000000000000000000000000..9239fdac00df140f0929f8488781ed24
 +}
 diff --git a/components/net/service_worker.rs b/components/net/service_worker.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..8a55c935349569f729c397322ff784de10a7a07b
+index 0000000000000000000000000000000000000000..16a3802d862df4100c9f95537f2df52ea7bb7260
 --- /dev/null
 +++ b/components/net/service_worker.rs
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,344 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 +
 +//! Giving the fetches of the documents to the service workers that control them.
++
++use std::time::Duration;
 +
 +use http::header::{HeaderValue, LOCATION};
 +use ipc_channel::ipc;
@@ -23932,6 +24680,11 @@ index 0000000000000000000000000000000000000000..8a55c935349569f729c397322ff784de
 +use crate::async_runtime::spawn_task;
 +use crate::fetch::fetch_params::FetchParams;
 +use crate::fetch::methods::{Data, DoneChannel};
++use crate::waiting::Waiting;
++
++/// How long to wait for a service worker, that usually answers in a few milliseconds or as fast as
++/// the network.
++const PATIENCE: Duration = Duration::from_secs(12);
 +
 +/// What is needed to know which fetches have to be given to the service worker manager. It is
 +/// always empty for private browsing.
@@ -24058,8 +24811,25 @@ index 0000000000000000000000000000000000000000..8a55c935349569f729c397322ff784de
 +            return None;
 +        }
 +
-+        // When the worker stops without having answered, the channel is closed.
-+        match receiver.recv().await? {
++        // When the worker stops without having answered, the channel is closed. If it does not even
++        // answer, the page would never load, so the network is used when it cannot do any harm.
++        let _waiting = Waiting::new(request.current_url().host_str(), "service worker");
++        let can_wait = request.body.is_some() || request.method != http::Method::GET;
++        let reply = if can_wait {
++            receiver.recv().await
++        } else {
++            match tokio::time::timeout(PATIENCE, receiver.recv()).await {
++                Ok(reply) => reply,
++                Err(_) => {
++                    eprintln!(
++                        "net: the service worker of {} does not answer",
++                        request.current_url().host_str().unwrap_or_default()
++                    );
++                    return None;
++                },
++            }
++        };
++        match reply? {
 +            ServiceWorkerFetchReply::NotHandled => None,
 +            ServiceWorkerFetchReply::Response(response) => Some(create_response(
 +                fetch_params,
@@ -24252,11 +25022,105 @@ index a68d1eb9a56ee56d9a0d197a8353b9e1a533e9c0..f7edc0b56b53b8bc038d231190f4e102
      }
  }
  
+diff --git a/components/net/waiting.rs b/components/net/waiting.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..87a6d5abbd64b3e6f330a624a6b6fe3147fe0aaa
+--- /dev/null
++++ b/components/net/waiting.rs
+@@ -0,0 +1,60 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! What each request is waiting for, to know why a page does not load.
++
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::time::{Duration, Instant};
++
++use parking_lot::Mutex;
++use rustc_hash::FxHashMap;
++
++struct Entry {
++    host: String,
++    stage: &'static str,
++    since: Instant,
++}
++
++static WAITING: Mutex<Option<FxHashMap<u64, Entry>>> = Mutex::new(None);
++static NEXT: AtomicU64 = AtomicU64::new(0);
++
++/// While this value is alive, a request is waiting for something.
++pub(crate) struct Waiting(u64);
++
++impl Waiting {
++    pub(crate) fn new(host: Option<&str>, stage: &'static str) -> Self {
++        let id = NEXT.fetch_add(1, Ordering::Relaxed);
++        WAITING.lock().get_or_insert_default().insert(
++            id,
++            Entry {
++                host: host.unwrap_or_default().to_owned(),
++                stage,
++                since: Instant::now(),
++            },
++        );
++        Self(id)
++    }
++}
++
++impl Drop for Waiting {
++    fn drop(&mut self) {
++        if let Some(waiting) = WAITING.lock().as_mut() {
++            waiting.remove(&self.0);
++        }
++    }
++}
++
++/// The host, the stage and the time of the requests that have been waiting for longer than `time`,
++/// starting by the oldest ones.
++pub fn waiting_requests(time: Duration) -> Vec<(String, &'static str, Duration)> {
++    let mut waiting: Vec<_> = WAITING
++        .lock()
++        .iter()
++        .flat_map(|waiting| waiting.values())
++        .map(|entry| (entry.host.clone(), entry.stage, entry.since.elapsed()))
++        .filter(|entry| entry.2 >= time)
++        .collect();
++    waiting.sort_by_key(|entry| std::cmp::Reverse(entry.2));
++    waiting
++}
+diff --git a/components/paint/lib.rs b/components/paint/lib.rs
+index 80698f4fdffa5a3e7606adc4df2c4d833928dc4b..1f919c113fa45a58bbb41ae22fca4a0f4b2b764b 100644
+--- a/components/paint/lib.rs
++++ b/components/paint/lib.rs
+@@ -33,6 +33,7 @@ mod web_content_animation;
+ #[cfg(feature = "webgl")]
+ mod webrender_external_images;
+ mod webview_renderer;
++mod wheel;
+ 
+ /// Data used to initialize the `Paint` subsystem.
+ pub struct InitialPaintState {
 diff --git a/components/paint/paint.rs b/components/paint/paint.rs
-index d8c298c7c93b8ae6d719e17ab782cc8444861251..58a33ac187ffbc0e478adb3d8c6e0299cf18fa74 100644
+index d8c298c7c93b8ae6d719e17ab782cc8444861251..5c756c53de06c3ca7311cf6c0d553d51f13f2266 100644
 --- a/components/paint/paint.rs
 +++ b/components/paint/paint.rs
-@@ -520,7 +520,14 @@ impl Paint {
+@@ -443,6 +443,15 @@ impl Paint {
+                     painter.set_frame_tree_for_webview(&frame_tree);
+                 }
+             },
++            PaintMessage::HasBlockingWheelListeners(webview_id, pipeline_id) => {
++                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) &&
++                    let Some(webview_renderer) = painter.webview_renderer_mut(webview_id)
++                {
++                    webview_renderer
++                        .ensure_pipeline_details(pipeline_id)
++                        .has_blocking_wheel_listeners = true;
++                }
++            },
+             PaintMessage::SetThrottled(webview_id, pipeline_id, throttled) => {
+                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                     painter.set_throttled(webview_id, pipeline_id, throttled);
+@@ -520,7 +529,14 @@ impl Paint {
              },
              PaintMessage::UpdateImages(painter_id, updates) => {
                  if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
@@ -24264,16 +25128,16 @@ index d8c298c7c93b8ae6d719e17ab782cc8444861251..58a33ac187ffbc0e478adb3d8c6e0299
 +                    painter.update_images(updates, None);
 +                }
 +            },
-+            PaintMessage::UpdateImagesAndNotify(painter_id, updates, rendered) => {
-+                if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
-+                    painter.update_images(updates, Some(rendered));
++            PaintMessage::UpdateImagesAndNotify(webview_id, updates, rendered) => {
++                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
++                    painter.update_images(updates, Some((webview_id, rendered)));
 +                } else {
 +                    let _ = rendered.send(());
                  }
              },
              PaintMessage::DelayNewFrameForCanvas(
 diff --git a/components/paint/painter.rs b/components/paint/painter.rs
-index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e125657fad115376546c99a675bf31c2ceb4a778 100644
+index 4a4ba11416da9d4bc7405817a45f54de5cd25715..b08014778d459b1d57b3f0f2059e1d648c721e68 100644
 --- a/components/paint/painter.rs
 +++ b/components/paint/painter.rs
 @@ -32,7 +32,7 @@ use profile_traits::time_profile;
@@ -24410,7 +25274,7 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e125657fad115376546c99a675bf31c2
          self.send_transaction(transaction);
      }
  
-@@ -1158,8 +1190,18 @@ impl Painter {
+@@ -1158,8 +1190,24 @@ impl Painter {
          }
      }
  
@@ -24418,10 +25282,16 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e125657fad115376546c99a675bf31c2
 +    pub(crate) fn update_images(
 +        &mut self,
 +        updates: SmallVec<[ImageUpdate; 1]>,
-+        rendered: Option<GenericCallback<()>>,
++        rendered: Option<(WebViewId, GenericCallback<()>)>,
 +    ) {
          let mut txn = Transaction::new();
-+        if let Some(rendered) = rendered {
++        let mut paint_now = false;
++        if let Some((webview_id, rendered)) = rendered {
++            // Nobody sees what a hidden WebView does, so it can wait for another frame.
++            paint_now = self
++                .webview_renderers
++                .get(&webview_id)
++                .is_some_and(|webview| !webview.hidden());
 +            txn.notify(NotificationRequest::new(
 +                Checkpoint::FrameRendered,
 +                Box::new(RenderedNotification(rendered)),
@@ -24430,8 +25300,18 @@ index 4a4ba11416da9d4bc7405817a45f54de5cd25715..e125657fad115376546c99a675bf31c2
          for update in updates {
              match update {
                  ImageUpdate::AddImage(key, description, data, is_animated_image) => {
+@@ -1213,6 +1261,9 @@ impl Painter {
+ 
+             self.screenshot_taker
+                 .prepare_screenshot_requests_for_render(&*self);
++        } else if paint_now {
++            txn.invalidate_rendered_frame(RenderReasons::ASYNC_IMAGE);
++            self.generate_frame(&mut txn, RenderReasons::ASYNC_IMAGE);
+         }
+ 
+         self.send_transaction(txn);
 diff --git a/components/paint/pipeline_details.rs b/components/paint/pipeline_details.rs
-index 603aa116417b3dce9918747222eb872cdc35ad0b..75ec98d007e222572cec7fe45075948aec379318 100644
+index 603aa116417b3dce9918747222eb872cdc35ad0b..02df40329e011a26ed66d0ddef9ebde67df8a6c8 100644
 --- a/components/paint/pipeline_details.rs
 +++ b/components/paint/pipeline_details.rs
 @@ -5,7 +5,7 @@
@@ -24443,7 +25323,14 @@ index 603aa116417b3dce9918747222eb872cdc35ad0b..75ec98d007e222572cec7fe45075948a
  use paint_api::{CompositionPipeline, PipelineExitSource};
  use rustc_hash::FxHashMap;
  use servo_base::Epoch;
-@@ -45,6 +45,9 @@ pub(crate) struct PipelineDetails {
+@@ -41,10 +41,16 @@ pub(crate) struct PipelineDetails {
+     /// Whether to use less resources by stopping animations.
+     pub throttled: bool,
+ 
++    /// Whether this pipeline can prevent the default action of the wheel events.
++    pub has_blocking_wheel_listeners: bool,
++
+     /// The `Paint`-side [ScrollTree]. This is used to allow finding and scrolling
      /// nodes in `Paint` before forwarding new offsets to WebRender.
      pub scroll_tree: ScrollTree,
  
@@ -24453,19 +25340,29 @@ index 603aa116417b3dce9918747222eb872cdc35ad0b..75ec98d007e222572cec7fe45075948a
      /// The paint metric status of the first paint.
      pub first_paint_metric: PaintMetricState,
  
-@@ -100,6 +103,7 @@ impl PipelineDetails {
+@@ -99,7 +105,9 @@ impl PipelineDetails {
+             animations_running: false,
              animation_callbacks_running: false,
              throttled: false,
++            has_blocking_wheel_listeners: false,
              scroll_tree: ScrollTree::default(),
 +            scrollbars: Vec::new(),
              first_paint_metric: PaintMetricState::Waiting,
              first_contentful_paint_metric: PaintMetricState::Waiting,
              lcp_candidates: VecDeque::new(),
 diff --git a/components/paint/tracing.rs b/components/paint/tracing.rs
-index b8e9515dd6b271f6ff87bee42e3e47d951a35adc..765aa0f8687eb424c31dc5421b3f91aafb3b4748 100644
+index b8e9515dd6b271f6ff87bee42e3e47d951a35adc..cf9e6830e267fb4780a879a871de113d7ced223f 100644
 --- a/components/paint/tracing.rs
 +++ b/components/paint/tracing.rs
-@@ -43,6 +43,7 @@ mod from_constellation {
+@@ -32,6 +32,7 @@ mod from_constellation {
+             match self {
+                 Self::ChangeRunningAnimationsState(..) => target!("ChangeRunningAnimationsState"),
+                 Self::SetFrameTreeForWebView(..) => target!("SetFrameTreeForWebView"),
++                Self::HasBlockingWheelListeners(..) => target!("HasBlockingWheelListeners"),
+                 Self::SetThrottled(..) => target!("SetThrottled"),
+                 Self::NewWebRenderFrameReady(..) => target!("NewWebRenderFrameReady"),
+                 Self::PipelineExited(..) => target!("PipelineExited"),
+@@ -43,6 +44,7 @@ mod from_constellation {
                  Self::GenerateFrame { .. } => target!("GenerateFrame"),
                  Self::GenerateImageKey(..) => target!("GenerateImageKey"),
                  Self::UpdateImages(..) => target!("UpdateImages"),
@@ -24474,10 +25371,14 @@ index b8e9515dd6b271f6ff87bee42e3e47d951a35adc..765aa0f8687eb424c31dc5421b3f91aa
                  Self::AddFont(..) => target!("AddFont"),
                  Self::AddSystemFont(..) => target!("AddSystemFont"),
 diff --git a/components/paint/webview_renderer.rs b/components/paint/webview_renderer.rs
-index dec67be851a695f6a4a52c6f528905006836f223..3d9bbe83469b597e8e766c2da2020f67e2f0d37f 100644
+index dec67be851a695f6a4a52c6f528905006836f223..9880a430335e6a9769ed088dc75aa1745d5401ca 100644
 --- a/components/paint/webview_renderer.rs
 +++ b/components/paint/webview_renderer.rs
-@@ -8,9 +8,9 @@ use std::rc::Rc;
+@@ -5,12 +5,13 @@
+ use std::cell::Cell;
+ use std::collections::hash_map::Entry;
+ use std::rc::Rc;
++use std::time::Instant;
  
  use crossbeam_channel::Sender;
  use embedder_traits::{
@@ -24486,11 +25387,11 @@ index dec67be851a695f6a4a52c6f528905006836f223..3d9bbe83469b597e8e766c2da2020f67
 -    WheelEvent,
 +    AnimationState, InputEvent, InputEventAndId, InputEventId, InputEventResult, MouseButton,
 +    MouseButtonAction, PaintHitTestResult, Scroll, TouchEvent, TouchEventType, ViewportDetails,
-+    WebViewPoint, WheelEvent,
++    WebViewPoint, WheelEvent, WheelSource,
  };
  use euclid::{Box2D, Rect, Scale, Size2D, Vector2D};
  use log::{debug, warn};
-@@ -21,7 +21,7 @@ use paint_api::viewport_description::{
+@@ -21,7 +22,7 @@ use paint_api::viewport_description::{
  };
  use paint_api::{PipelineExitSource, SendableFrameTree, WebViewTrait};
  use rustc_hash::FxHashMap;
@@ -24499,7 +25400,15 @@ index dec67be851a695f6a4a52c6f528905006836f223..3d9bbe83469b597e8e766c2da2020f67
  use servo_constellation_traits::{
      EmbedderToConstellationMessage, ScrollStateUpdate, WindowSizeType,
  };
-@@ -55,6 +55,17 @@ pub(crate) struct ScrollEvent {
+@@ -43,6 +44,7 @@ use crate::touch::{
+     PanPolicyInput, PendingTouchInputEvent, TouchHandler, TouchIdMoveTracking, TouchMoveAllowed,
+     TouchSequenceState,
+ };
++use crate::wheel::{WheelRefreshDriverObserver, WheelScroller};
+ 
+ #[derive(Clone, Copy)]
+ pub(crate) struct ScrollEvent {
+@@ -55,6 +57,17 @@ pub(crate) struct ScrollEvent {
      pub scroll_type: ScrollType,
  }
  
@@ -24517,7 +25426,7 @@ index dec67be851a695f6a4a52c6f528905006836f223..3d9bbe83469b597e8e766c2da2020f67
  #[derive(Clone, Copy)]
  pub(crate) enum ScrollZoomEvent {
      /// A pinch zoom event that magnifies the view by the given factor from the given
-@@ -98,6 +109,10 @@ pub(crate) struct WebViewRenderer {
+@@ -98,12 +111,18 @@ pub(crate) struct WebViewRenderer {
      pub rect: DeviceRect,
      /// Tracks details about each active pipeline that `Paint` knows about.
      pub pipelines: FxHashMap<PipelineId, PipelineDetails>,
@@ -24528,7 +25437,15 @@ index dec67be851a695f6a4a52c6f528905006836f223..3d9bbe83469b597e8e766c2da2020f67
      /// Pending scroll/zoom events.
      pending_scroll_zoom_events: Vec<ScrollZoomEvent>,
      /// A map of pending wheel events. These are events that have been sent to script,
-@@ -158,6 +173,8 @@ impl WebViewRenderer {
+     /// but are waiting for processing. When they are handled by script, they may trigger
+     /// scroll events depending on whether `preventDefault()` was called on the event.
+     pending_wheel_events: FxHashMap<InputEventId, WheelEvent>,
++    /// How the page moves with the wheel and the touchpad.
++    wheel: WheelScroller,
+     /// Touch input state machine
+     touch_handler: TouchHandler,
+     /// "Desktop-style" zoom that resizes the viewport to fit the window.
+@@ -158,8 +177,11 @@ impl WebViewRenderer {
              rect,
              pipelines: Default::default(),
              touch_handler: TouchHandler::new(webview_id),
@@ -24536,8 +25453,11 @@ index dec67be851a695f6a4a52c6f528905006836f223..3d9bbe83469b597e8e766c2da2020f67
 +            pending_scrollbar_result: None,
              pending_scroll_zoom_events: Default::default(),
              pending_wheel_events: Default::default(),
++            wheel: Default::default(),
              page_zoom: DEFAULT_PAGE_ZOOM,
-@@ -477,12 +494,182 @@ impl WebViewRenderer {
+             pinch_zoom: PinchZoom::new(rect),
+             hidpi_scale_factor: Scale::new(hidpi_scale_factor.0),
+@@ -477,19 +499,213 @@ impl WebViewRenderer {
          }
      }
  
@@ -24720,6 +25640,402 @@ index dec67be851a695f6a4a52c6f528905006836f223..3d9bbe83469b597e8e766c2da2020f67
          if let InputEvent::Touch(touch_event) = event_and_id.event {
              return self.on_touch_event(render_api, repaint_reason, touch_event, event_and_id.id);
          }
+ 
+         if let InputEvent::Wheel(wheel_event) = event_and_id.event {
+-            self.pending_wheel_events
+-                .insert(event_and_id.id, wheel_event);
++            if wheel_event.source == WheelSource::FingersLifted {
++                self.wheel.fingers_lifted(Instant::now());
++                self.observe_frames_for_wheel(repaint_reason);
++                return false;
++            }
++            let must_wait = self
++                .pipelines
++                .values()
++                .any(|pipeline| pipeline.has_blocking_wheel_listeners);
++            if self
++                .wheel
++                .must_wait_for_page(event_and_id.id, must_wait, Instant::now())
++            {
++                self.pending_wheel_events
++                    .insert(event_and_id.id, wheel_event);
++            } else {
++                self.scroll_with_wheel(repaint_reason, wheel_event);
++            }
++        }
++
++        // Something else has been touched, so the page must be still.
++        if matches!(
++            event_and_id.event,
++            InputEvent::MouseButton(_) | InputEvent::Keyboard(_)
++        ) {
++            self.wheel.stop();
+         }
+ 
+         self.dispatch_input_event_with_hit_testing(render_api, event_and_id)
+@@ -1199,14 +1415,45 @@ impl WebViewRenderer {
+                 );
+         }
+ 
+-        if let Some(wheel_event) = self.pending_wheel_events.remove(&id) &&
+-            !result.contains(InputEventResult::DefaultPrevented)
++        if let Some(wheel_event) = self.pending_wheel_events.remove(&id) {
++            let prevented = result.contains(InputEventResult::DefaultPrevented);
++            self.wheel.page_answered(id, prevented);
++            if !prevented {
++                self.scroll_with_wheel(repaint_reason, wheel_event);
++            }
++        }
++    }
++
++    fn scroll_with_wheel(&mut self, repaint_reason: &Cell<RepaintReason>, event: WheelEvent) {
++        // A scroll delta for a wheel event is the inverse of the wheel delta.
++        let delta = DeviceVector2D::new(-event.delta.x as f32, -event.delta.y as f32);
++        if let Some(delta) = self
++            .wheel
++            .add(delta, event.point, event.source, Instant::now())
+         {
+-            // A scroll delta for a wheel event is the inverse of the wheel delta.
+-            let scroll_delta =
+-                DeviceVector2D::new(-wheel_event.delta.x as f32, -wheel_event.delta.y as f32);
+-            self.notify_scroll_event(Scroll::Delta(scroll_delta.into()), wheel_event.point);
++            self.notify_scroll_event(Scroll::Delta(delta.into()), event.point);
+         }
++        self.observe_frames_for_wheel(repaint_reason);
++    }
++
++    fn observe_frames_for_wheel(&mut self, repaint_reason: &Cell<RepaintReason>) {
++        if !self.wheel.start_observing() {
++            return;
++        }
++        self.refresh_driver
++            .add_observer(Rc::new(WheelRefreshDriverObserver {
++                webview_id: self.id,
++            }));
++        repaint_reason.set(repaint_reason.get().union(RepaintReason::StartedFlinging));
++    }
++
++    /// Move the page a bit more. Returns whether it is still moving.
++    pub(crate) fn update_wheel_scroll_at_new_frame_start(&mut self) -> bool {
++        let Some((delta, point)) = self.wheel.advance(Instant::now()) else {
++            return false;
++        };
++        self.notify_scroll_event(Scroll::Delta(delta.into()), point);
++        true
+     }
+ 
+     /// Get the transform from page to device pixels of this [`WebViewRenderer`]
+diff --git a/components/paint/wheel.rs b/components/paint/wheel.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..0d344b59dfefc0a595575adc23568cd5dacce96f
+--- /dev/null
++++ b/components/paint/wheel.rs
+@@ -0,0 +1,305 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Smooth scrolling with the wheel and the touchpad.
++//!
++//! The page only has to be asked about the first event of each gesture, and only if it has a
++//! listener that could prevent it. The rest of the movement does not depend on how busy it is.
++
++use std::collections::VecDeque;
++use std::time::{Duration, Instant};
++
++use embedder_traits::{InputEventId, WebViewPoint, WheelSource};
++use servo_base::id::WebViewId;
++use webrender_api::units::DeviceVector2D;
++
++use crate::painter::Painter;
++use crate::refresh_driver::RefreshDriverObserver;
++use crate::webview_renderer::WebViewRenderer;
++
++/// The time without events that separates two gestures.
++const GESTURE_GAP: Duration = Duration::from_millis(400);
++/// How fast the page gets to the position of the wheel, in seconds.
++const NOTCH_TIME: f32 = 0.045;
++/// How fast the page stops after lifting the fingers, in seconds.
++const INERTIA_TIME: f32 = 0.325;
++/// The movement that is used to know the speed of the fingers.
++const SPEED_WINDOW: Duration = Duration::from_millis(100);
++/// If the fingers have been still for this long before lifting them, there is no inertia.
++const STILL_TIME: Duration = Duration::from_millis(60);
++/// Speeds in device pixels per second.
++const MINIMUM_START_SPEED: f32 = 150.;
++const MINIMUM_SPEED: f32 = 25.;
++const MAXIMUM_SPEED: f32 = 14000.;
++/// The time between two frames when it is not known, in seconds.
++const USUAL_FRAME: f32 = 1. / 120.;
++
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++enum Answer {
++    #[default]
++    Unknown,
++    /// The page does not handle the gesture.
++    Free,
++}
++
++#[derive(Default)]
++pub(crate) struct WheelScroller {
++    last_event: Option<Instant>,
++    answer: Answer,
++    /// The events of the current gesture that the page has to answer.
++    asked: Vec<InputEventId>,
++    /// What is left to move because of the notches of the wheel.
++    remaining: DeviceVector2D,
++    /// The speed of the page after lifting the fingers.
++    speed: DeviceVector2D,
++    /// The last movements of the fingers.
++    samples: VecDeque<(Instant, DeviceVector2D)>,
++    point: Option<WebViewPoint>,
++    last_frame: Option<Instant>,
++    observing: bool,
++}
++
++impl WheelScroller {
++    /// A new event has arrived. Returns whether nothing can move until the page handles it.
++    pub(crate) fn must_wait_for_page(
++        &mut self,
++        id: InputEventId,
++        page_has_listeners: bool,
++        now: Instant,
++    ) -> bool {
++        let is_new_gesture = self
++            .last_event
++            .is_none_or(|last| now.saturating_duration_since(last) > GESTURE_GAP);
++        self.last_event = Some(now);
++        if is_new_gesture {
++            self.answer = Answer::Unknown;
++            self.asked.clear();
++        }
++        if !page_has_listeners || self.answer == Answer::Free {
++            return false;
++        }
++        self.asked.push(id);
++        true
++    }
++
++    /// The page has handled one of the events that it was asked about.
++    pub(crate) fn page_answered(&mut self, id: InputEventId, prevented: bool) {
++        if self.asked.contains(&id) {
++            self.asked.retain(|asked| *asked != id);
++            if !prevented {
++                self.answer = Answer::Free;
++            }
++        }
++    }
++
++    /// Returns the movement to do now, if any.
++    pub(crate) fn add(
++        &mut self,
++        delta: DeviceVector2D,
++        point: WebViewPoint,
++        source: WheelSource,
++        now: Instant,
++    ) -> Option<DeviceVector2D> {
++        self.point = Some(point);
++        self.speed = DeviceVector2D::zero();
++        match source {
++            WheelSource::Notch => {
++                // When changing the direction, the previous movement is no longer wanted.
++                if self.remaining.dot(delta) < 0. {
++                    self.remaining = DeviceVector2D::zero();
++                }
++                self.remaining += delta;
++                None
++            },
++            WheelSource::Fingers => {
++                self.remaining = DeviceVector2D::zero();
++                self.samples.push_back((now, delta));
++                self.forget_old_samples(now);
++                Some(delta)
++            },
++            WheelSource::Exact => Some(delta),
++            WheelSource::FingersLifted => None,
++        }
++    }
++
++    fn forget_old_samples(&mut self, now: Instant) {
++        while self
++            .samples
++            .front()
++            .is_some_and(|(when, _)| now.saturating_duration_since(*when) > SPEED_WINDOW)
++        {
++            self.samples.pop_front();
++        }
++    }
++
++    pub(crate) fn fingers_lifted(&mut self, now: Instant) {
++        self.last_event = None;
++        self.forget_old_samples(now);
++        let samples = std::mem::take(&mut self.samples);
++        let (Some((first, _)), Some((last, _))) = (samples.front(), samples.back()) else {
++            return;
++        };
++        if samples.len() < 2 || now.saturating_duration_since(*last) > STILL_TIME {
++            return;
++        }
++        // The first movement is the one that happened before its time.
++        let moved = samples
++            .iter()
++            .skip(1)
++            .fold(DeviceVector2D::zero(), |sum, (_, delta)| sum + *delta);
++        let time = last.saturating_duration_since(*first).as_secs_f32();
++        let speed = moved / time.max(USUAL_FRAME);
++        if speed.length() >= MINIMUM_START_SPEED {
++            self.speed = speed.with_max_length(MAXIMUM_SPEED);
++        }
++    }
++
++    pub(crate) fn stop(&mut self) {
++        self.speed = DeviceVector2D::zero();
++        self.remaining = DeviceVector2D::zero();
++    }
++
++    fn is_moving(&self) -> bool {
++        self.speed != DeviceVector2D::zero() || self.remaining != DeviceVector2D::zero()
++    }
++
++    /// Returns whether the start of the frames has to be observed from now on.
++    pub(crate) fn start_observing(&mut self) -> bool {
++        if self.observing || !self.is_moving() {
++            return false;
++        }
++        self.observing = true;
++        self.last_frame = None;
++        true
++    }
++
++    /// How much to move in the frame that starts, or `None` if the page is already still.
++    pub(crate) fn advance(&mut self, now: Instant) -> Option<(DeviceVector2D, WebViewPoint)> {
++        let point = self.point.filter(|_| self.is_moving());
++        let Some(point) = point else {
++            self.observing = false;
++            return None;
++        };
++        let time = self
++            .last_frame
++            .map_or(USUAL_FRAME, |last| {
++                now.saturating_duration_since(last).as_secs_f32()
++            })
++            .min(0.05);
++        self.last_frame = Some(now);
++
++        let mut delta = DeviceVector2D::zero();
++        if self.remaining != DeviceVector2D::zero() {
++            let step = self.remaining * (1. - (-time / NOTCH_TIME).exp());
++            // The last pixel would take forever.
++            if (self.remaining - step).length() < 0.5 {
++                delta += self.remaining;
++                self.remaining = DeviceVector2D::zero();
++            } else {
++                delta += step;
++                self.remaining -= step;
++            }
++        }
++        if self.speed != DeviceVector2D::zero() {
++            let left = (-time / INERTIA_TIME).exp();
++            delta += self.speed * (INERTIA_TIME * (1. - left));
++            self.speed *= left;
++            if self.speed.length() < MINIMUM_SPEED {
++                self.speed = DeviceVector2D::zero();
++            }
++        }
++        Some((delta, point))
++    }
++}
++
++pub(crate) struct WheelRefreshDriverObserver {
++    pub webview_id: WebViewId,
++}
++
++impl RefreshDriverObserver for WheelRefreshDriverObserver {
++    fn frame_started(&self, painter: &mut Painter) -> bool {
++        painter
++            .webview_renderer_mut(self.webview_id)
++            .is_some_and(WebViewRenderer::update_wheel_scroll_at_new_frame_start)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use euclid::Point2D;
++
++    use super::*;
++
++    fn point() -> WebViewPoint {
++        WebViewPoint::Device(Point2D::new(1., 1.))
++    }
++
++    fn move_until_still(scroller: &mut WheelScroller, mut now: Instant) -> (DeviceVector2D, u32) {
++        let (mut total, mut frames) = (DeviceVector2D::zero(), 0);
++        while let Some((delta, _)) = scroller.advance(now) {
++            total += delta;
++            frames += 1;
++            now += Duration::from_micros(8333);
++            assert!(frames < 1000);
++        }
++        (total, frames)
++    }
++
++    #[test]
++    fn notch_is_smooth_and_exact() {
++        let mut scroller = WheelScroller::default();
++        let now = Instant::now();
++        let delta = DeviceVector2D::new(0., 90.);
++        assert_eq!(scroller.add(delta, point(), WheelSource::Notch, now), None);
++        assert!(scroller.start_observing());
++        assert!(!scroller.start_observing());
++        let (total, frames) = move_until_still(&mut scroller, now);
++        assert!((total.y - 90.).abs() < 0.01, "{total:?}");
++        assert!((10..60).contains(&frames), "{frames}");
++        assert!(!scroller.start_observing());
++    }
++
++    #[test]
++    fn inertia_only_when_fingers_were_moving() {
++        let start = Instant::now();
++        let mut scroller = WheelScroller::default();
++        let mut now = start;
++        for _ in 0..10 {
++            now += Duration::from_millis(8);
++            let delta = DeviceVector2D::new(0., 16.);
++            let moved = scroller.add(delta, point(), WheelSource::Fingers, now);
++            assert_eq!(moved, Some(delta));
++        }
++        scroller.fingers_lifted(now + Duration::from_millis(8));
++        let (total, _) = move_until_still(&mut scroller, now);
++        // 2000 pixels per second.
++        assert!((600. ..660.).contains(&total.y), "{total:?}");
++
++        for _ in 0..10 {
++            now += Duration::from_millis(8);
++            let delta = DeviceVector2D::new(0., 16.);
++            scroller.add(delta, point(), WheelSource::Fingers, now);
++        }
++        scroller.fingers_lifted(now + Duration::from_millis(200));
++        assert!(!scroller.start_observing());
++    }
++
++    #[test]
++    fn page_is_only_asked_once() {
++        let mut scroller = WheelScroller::default();
++        let mut now = Instant::now();
++        let id = InputEventId::new();
++        assert!(!scroller.must_wait_for_page(InputEventId::new(), false, now));
++        now += Duration::from_secs(1);
++        assert!(scroller.must_wait_for_page(id, true, now));
++        assert!(scroller.must_wait_for_page(InputEventId::new(), true, now));
++        scroller.page_answered(id, false);
++        assert!(!scroller.must_wait_for_page(InputEventId::new(), true, now));
++        now += Duration::from_secs(1);
++        let id = InputEventId::new();
++        assert!(scroller.must_wait_for_page(id, true, now));
++        scroller.page_answered(id, true);
++        assert!(scroller.must_wait_for_page(InputEventId::new(), true, now));
++    }
++}
 diff --git a/components/pixels/Cargo.toml b/components/pixels/Cargo.toml
 index 1c717e4c2b5f68efa9342b1dd2e17efa0c80f27e..2c525d68540bb093a0e1c892e2875f5c535b300e 100644
 --- a/components/pixels/Cargo.toml
@@ -28562,7 +29878,7 @@ index 3def9ec13eabc8912ef9e90ca4b7e83f6bbb5893..dce93a5187b7394a07e9112374091e5a
          let has_running_animations = self.has_running_animations.get();
          let has_pending_events = !self.pending_events.borrow().is_empty();
 diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
-index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4836e0171 100644
+index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..67f3b640bbb2c45077f90f5f23ef80759395c7f1 100644
 --- a/components/script/dom/document/document.rs
 +++ b/components/script/dom/document/document.rs
 @@ -76,7 +76,7 @@ use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, WebViewId};
@@ -28666,15 +29982,25 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
      pub(crate) fn module_map(
          &self,
      ) -> &DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>> {
-@@ -1178,6 +1200,7 @@ impl Document {
+@@ -1176,8 +1198,17 @@ impl Document {
+             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
+ 
          if activity != DocumentActivity::FullyActive {
++            // A document that goes to the session history half loaded does not need the rest.
++            // Its loads could otherwise hold up the ones of the document that replaces it.
++            if activity == DocumentActivity::Inactive &&
++                !self.window_detached() &&
++                self.ready_state.get() != DocumentReadyState::Complete
++            {
++                self.abort_a_document_and_its_descendants(cx, AbortReason::Navigate);
++            }
              if !self.window_detached() {
                  self.window().suspend(cx);
 +                self.window().release_media();
              }
              media.suspend(&client_context_id);
              return;
-@@ -1763,11 +1786,7 @@ impl Document {
+@@ -1763,11 +1794,7 @@ impl Document {
      pub(crate) fn run_the_scroll_steps(&self, cx: &mut JSContext) {
          // Step 1: For each scrolling box `box` that was scrolled:
          //
@@ -28687,7 +30013,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
          let boxes_that_were_scrolled: Vec<_> = self
              .pending_scroll_events
              .borrow()
-@@ -1787,10 +1806,13 @@ impl Document {
+@@ -1787,10 +1814,13 @@ impl Document {
              // let doc be the VisualViewport’s associated document and target be the
              // VisualViewport. Otherwise, box belongs to an element and let doc be the
              // element’s node document and target be the element.
@@ -28704,7 +30030,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
  
              // Step 1.2: If box belongs to a snap container, snapcontainer, run the
              // update scrollsnapchange targets steps for snapcontainer.
-@@ -2051,6 +2073,20 @@ impl Document {
+@@ -2051,6 +2081,20 @@ impl Document {
          ident
      }
  
@@ -28725,7 +30051,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
      /// <https://html.spec.whatwg.org/multipage/#dom-window-cancelanimationframe>
      pub(crate) fn cancel_animation_frame(&self, ident: u32) {
          let mut list = self.animation_frame_list.borrow_mut();
-@@ -2078,7 +2114,9 @@ impl Document {
+@@ -2078,7 +2122,9 @@ impl Document {
          }
          self.running_animation_callbacks.set(false);
  
@@ -28736,7 +30062,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
              self.window().send_to_constellation(
                  ScriptToConstellationMessage::ChangeRunningAnimationsState(
                      AnimationState::AnimationCallbacksAbsent,
-@@ -2896,7 +2934,7 @@ impl Document {
+@@ -2896,7 +2942,7 @@ impl Document {
                  update_with_current_instant(&document.navigation_timing.dom_content_loaded_event_end);
                  // Step 6.4. Enable the client message queue of the ServiceWorkerContainer object
                  // whose associated service worker client is the Document object's relevant settings object.
@@ -28745,7 +30071,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
  
                  // Step 6.5. Invoke WebDriver BiDi DOM content loaded with the Document's browsing context,
                  // and a new WebDriver BiDi navigation status whose id is the Document object's during-loading
-@@ -3727,7 +3765,7 @@ impl Document {
+@@ -3727,7 +3773,7 @@ impl Document {
      }
  
      /// <https://html.spec.whatwg.org/multipage/#allowed-to-use>
@@ -28754,7 +30080,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
          // Step 1. If document's browsing context is null, then return false.
          if !self.has_browsing_context {
              return false;
-@@ -3741,9 +3779,36 @@ impl Document {
+@@ -3741,9 +3787,36 @@ impl Document {
          // Step 3. If the result of running is feature enabled in document for origin on
          // feature, document, and document's origin is "Enabled", then return true.
          // Step 4. Return false.
@@ -28794,7 +30120,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
      }
  
      /// Add an [`IntersectionObserver`] to the [`Document`], to be processed in the [`Document`]'s event loop.
-@@ -4239,6 +4304,12 @@ impl<'dom> LayoutDom<'dom, Document> {
+@@ -4239,6 +4312,12 @@ impl<'dom> LayoutDom<'dom, Document> {
          self.unsafe_get().quirks_mode.get()
      }
  
@@ -28807,7 +30133,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
      #[inline]
      pub(crate) fn shared_style_locks(self) -> &'dom SharedRwLocks {
          self.unsafe_get().shared_style_locks()
-@@ -4423,6 +4494,7 @@ impl Document {
+@@ -4423,6 +4502,7 @@ impl Document {
              tag_map: DomRefCell::new(HashMapTracedValues::new_fx()),
              tagns_map: DomRefCell::new(HashMapTracedValues::new_fx()),
              classes_map: DomRefCell::new(HashMapTracedValues::new()),
@@ -28815,7 +30141,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
              images: Default::default(),
              embeds: Default::default(),
              links: Default::default(),
-@@ -4487,6 +4559,7 @@ impl Document {
+@@ -4487,6 +4567,7 @@ impl Document {
              selection: MutNullableDom::new(None),
              timeline: Dom::from_ref(timeline),
              animation_manager: AnimationManager::new(),
@@ -28823,7 +30149,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
              dirty_root: Default::default(),
              declarative_refresh: Default::default(),
              resize_observers: Default::default(),
-@@ -4517,6 +4590,7 @@ impl Document {
+@@ -4517,6 +4598,7 @@ impl Document {
              custom_element_reaction_stack,
              active_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
              creation_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
@@ -28831,7 +30157,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
              favicon: RefCell::new(None),
              ever_had_favicon_link: Cell::new(false),
              websockets: DOMTracker::new(),
-@@ -4540,12 +4614,13 @@ impl Document {
+@@ -4540,12 +4622,13 @@ impl Document {
              )),
              image_cache,
              history: Default::default(),
@@ -28846,7 +30172,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
          }
      }
  
-@@ -5138,6 +5213,15 @@ impl Document {
+@@ -5138,6 +5221,15 @@ impl Document {
          self.stylesheets.borrow().len()
      }
  
@@ -28862,7 +30188,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
      pub(crate) fn stylesheet_at(
          &self,
          cx: &mut JSContext,
-@@ -5301,6 +5385,10 @@ impl Document {
+@@ -5301,6 +5393,10 @@ impl Document {
              .current_time_in_seconds()
      }
  
@@ -28873,7 +30199,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
      pub(crate) fn animation_manager(&self) -> &AnimationManager {
          &self.animation_manager
      }
-@@ -5363,14 +5451,18 @@ impl Document {
+@@ -5363,14 +5459,18 @@ impl Document {
          let current_timeline_value = self.current_animation_timeline_value();
          self.animation_manager
              .update_for_new_timeline_value(&self.window, current_timeline_value);
@@ -28892,7 +30218,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
      }
  
      pub(crate) fn set_has_pending_animated_image_update(&self) {
-@@ -5741,13 +5833,15 @@ impl Document {
+@@ -5741,13 +5841,15 @@ impl Document {
          self.iframe_load_in_progress.set(value)
      }
  
@@ -28915,7 +30241,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
      }
  
      pub(crate) fn theme_override(&self) -> Option<Theme> {
-@@ -6798,6 +6892,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+@@ -6798,6 +6900,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
          NodeList::new_elements_by_name_list(cx, self.window(), self, name)
      }
  
@@ -28928,7 +30254,7 @@ index d8df9ba0cf79ba654df386f2b7d050b306d5eab7..b7099dde64288d5f6e6ad2c26572a7d4
      /// <https://html.spec.whatwg.org/multipage/#dom-document-images>
      fn Images(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
          self.images.or_init(|| {
-@@ -7658,6 +7758,16 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
+@@ -7658,6 +7766,16 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
      fn Timeline(&self) -> DomRoot<DocumentTimeline> {
          self.timeline.as_rooted()
      }
@@ -29663,6 +30989,45 @@ index 0000000000000000000000000000000000000000..6fac8509df50d413d541d728340b6deb
 +        self.upcast::<Event>().IsTrusted()
 +    }
 +}
+diff --git a/components/script/dom/event/eventtarget.rs b/components/script/dom/event/eventtarget.rs
+index 468fa96d2b354b740706bc5aebd0dedafcf35101..9b308a29b906a10db0faead2a0408bd8ff44ade6 100644
+--- a/components/script/dom/event/eventtarget.rs
++++ b/components/script/dom/event/eventtarget.rs
+@@ -482,6 +482,16 @@ impl EventTarget {
+         }
+     }
+ 
++    /// Tell the renderer that it has to wait for this document before scrolling with the wheel.
++    fn notify_wheel_listener_added(&self, ty: &Atom, passive: bool) {
++        if !passive &&
++            (**ty == *"wheel" || **ty == *"mousewheel") &&
++            let Some(window) = self.global().downcast::<Window>()
++        {
++            window.notify_blocking_wheel_listener();
++        }
++    }
++
+     /// Notify the global about a listener being removed for a given event type.
+     fn notify_listener_removed(&self, ty: &Atom) {
+         if let Some(interest) = self.interest_for_event_type(ty) {
+@@ -597,7 +607,8 @@ impl EventTarget {
+                         passive: self.default_passive_value(&ty),
+                         removed: false,
+                     })));
+-                    self.notify_listener_added(&ty)
++                    self.notify_listener_added(&ty);
++                    self.notify_wheel_listener_added(&ty, self.default_passive_value(&ty));
+                 }
+             },
+         }
+@@ -984,6 +995,7 @@ impl EventTarget {
+                 removed: false,
+             })));
+             self.notify_listener_added(&ty);
++            self.notify_wheel_listener_added(&ty, passive);
+         }
+     }
+ 
 diff --git a/components/script/dom/event/mod.rs b/components/script/dom/event/mod.rs
 index c59d6a981cc28055dbc9e1f96ac680a2a85b961b..793180a931285cc71a62f0185d455d3d74e1990c 100644
 --- a/components/script/dom/event/mod.rs
@@ -30908,10 +32273,10 @@ index 042d5be04a0315efbb9221455632faeeb7bfebd9..1cf16898d22f190db09a479b7f1c4edd
                  // <https://html.spec.whatwg.org/multipage/#reacting-to-dom-mutations>
                  // The element's crossorigin attribute's state is changed.
 diff --git a/components/script/dom/html/embedded_content/htmlmediaelement.rs b/components/script/dom/html/embedded_content/htmlmediaelement.rs
-index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33d4e46492 100644
+index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..087757e5ea21e20230e63896036ffbeab3877aa6 100644
 --- a/components/script/dom/html/embedded_content/htmlmediaelement.rs
 +++ b/components/script/dom/html/embedded_content/htmlmediaelement.rs
-@@ -34,7 +34,11 @@ use servo_base::generic_channel::{self};
+@@ -34,8 +34,13 @@ use servo_base::generic_channel::{self};
  use servo_config::pref;
  use servo_media::player::audio::AudioRenderer;
  use servo_media::player::video::{VideoFrame, VideoFrameRenderer};
@@ -30922,9 +32287,11 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
 +};
 +use servo_media::streams::registry::MediaStreamId;
  use servo_media::{ClientContextId, ServoMedia, SupportsMediaType};
++use webrender_api::ImageKey;
  use servo_url::ServoUrl;
  use stylo_atoms::Atom;
-@@ -49,6 +53,7 @@ use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::{
+ use uuid::Uuid;
+@@ -49,6 +54,7 @@ use crate::dom::bindings::codegen::Bindings::HTMLMediaElementBinding::{
  };
  use crate::dom::bindings::codegen::Bindings::MediaErrorBinding::MediaErrorConstants::*;
  use crate::dom::bindings::codegen::Bindings::MediaErrorBinding::MediaErrorMethods;
@@ -30932,7 +32299,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
  use crate::dom::bindings::codegen::Bindings::NavigatorBinding::Navigator_Binding::NavigatorMethods;
  use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
  use crate::dom::bindings::codegen::Bindings::TextTrackBinding::{
-@@ -58,7 +63,7 @@ use crate::dom::bindings::codegen::Bindings::TextTrackCueBinding::TextTrackCueMe
+@@ -58,7 +64,7 @@ use crate::dom::bindings::codegen::Bindings::TextTrackCueBinding::TextTrackCueMe
  use crate::dom::bindings::codegen::Bindings::URLBinding::URLMethods;
  use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
  use crate::dom::bindings::codegen::UnionTypes::{
@@ -30941,7 +32308,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
  };
  use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
  use crate::dom::bindings::inheritance::Castable;
-@@ -86,6 +91,7 @@ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
+@@ -86,6 +92,7 @@ use crate::dom::html::htmlvideoelement::HTMLVideoElement;
  use crate::dom::mediaerror::MediaError;
  use crate::dom::mediafragmentparser::MediaFragmentParser;
  use crate::dom::medialist::MediaList;
@@ -30949,8 +32316,14 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
  use crate::dom::mediastream::MediaStream;
  use crate::dom::node::virtualmethods::VirtualMethods;
  use crate::dom::node::{Node, NodeDamage, NodeTraits, UnbindContext};
-@@ -229,6 +235,8 @@ pub(crate) struct HTMLMediaElement {
+@@ -227,8 +234,14 @@ pub(crate) struct HTMLMediaElement {
+     event_handler: RefCell<Option<Arc<Mutex<HTMLMediaElementEventHandler>>>>,
+     /// <https://html.spec.whatwg.org/multipage/#show-poster-flag>
      show_poster: Cell<bool>,
++    /// The image that was there the last time that this was painted, and if the poster hid it.
++    #[no_trace]
++    #[ignore_malloc_size_of = "Defined in webrender_api"]
++    painted_frame: Cell<Option<(ImageKey, bool)>>,
      /// <https://html.spec.whatwg.org/multipage/#dom-media-duration>
      duration: Cell<f64>,
 +    /// Whether the assigned stream had some track that had not ended.
@@ -30958,7 +32331,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
      /// <https://html.spec.whatwg.org/multipage/#current-playback-position>
      current_playback_position: Cell<f64>,
      /// <https://html.spec.whatwg.org/multipage/#official-playback-position>
-@@ -259,6 +267,11 @@ pub(crate) struct HTMLMediaElement {
+@@ -259,6 +272,11 @@ pub(crate) struct HTMLMediaElement {
      /// is a blob.
      #[no_trace]
      blob_url: DomRefCell<Option<ServoUrl>>,
@@ -30970,15 +32343,17 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
      /// <https://html.spec.whatwg.org/multipage/#dom-media-played>
      played: DomRefCell<TimeRangesContainer>,
      // https://html.spec.whatwg.org/multipage/#dom-media-audiotracks
-@@ -437,6 +450,7 @@ impl HTMLMediaElement {
+@@ -436,7 +454,9 @@ impl HTMLMediaElement {
+             audio_renderer: Default::default(),
              event_handler: Default::default(),
              show_poster: Cell::new(true),
++            painted_frame: Default::default(),
              duration: Cell::new(f64::NAN),
 +            stream_is_active: Cell::new(false),
              current_playback_position: Cell::new(0.),
              official_playback_position: Cell::new(0.),
              default_playback_start_position: Cell::new(0.),
-@@ -445,6 +459,8 @@ impl HTMLMediaElement {
+@@ -445,6 +465,8 @@ impl HTMLMediaElement {
              current_seek_position: Cell::new(f64::NAN),
              resource_url: DomRefCell::new(None),
              blob_url: DomRefCell::new(None),
@@ -30987,7 +32362,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
              played: DomRefCell::new(TimeRangesContainer::default()),
              audio_tracks_list: Default::default(),
              video_tracks_list: Default::default(),
-@@ -459,6 +475,21 @@ impl HTMLMediaElement {
+@@ -459,6 +481,21 @@ impl HTMLMediaElement {
          }
      }
  
@@ -31009,7 +32384,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
      pub(crate) fn network_state(&self) -> NetworkState {
          self.network_state.get()
      }
-@@ -483,7 +514,10 @@ impl HTMLMediaElement {
+@@ -483,7 +520,10 @@ impl HTMLMediaElement {
              .as_ref()
              .is_some_and(|player| !player.lock().unwrap().paused());
  
@@ -31021,7 +32396,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
              if let Some(ref player) = *self.player.borrow() {
                  let player = player.lock().unwrap();
  
-@@ -497,7 +531,8 @@ impl HTMLMediaElement {
+@@ -497,7 +537,8 @@ impl HTMLMediaElement {
                      error!("Could not play media: {error:?}");
                  }
              }
@@ -31031,7 +32406,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
              let Some(ref player) = *self.player.borrow() &&
              let Err(error) = player.lock().unwrap().pause()
          {
-@@ -1078,11 +1113,11 @@ impl HTMLMediaElement {
+@@ -1078,11 +1119,11 @@ impl HTMLMediaElement {
                  // > to fire an event named timeupdate at the element,
                  // > and queue a media element task given the media element
                  // > to fire an event named waiting at the element.
@@ -31048,7 +32423,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
                  {
                      self.queue_media_element_task_to_fire_event(atom!("timeupdate"));
                      self.queue_media_element_task_to_fire_event(atom!("waiting"));
-@@ -1623,6 +1658,26 @@ impl HTMLMediaElement {
+@@ -1623,6 +1664,26 @@ impl HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
      fn resource_fetch_algorithm(&self, cx: &JSContext, resource: Resource) {
@@ -31075,7 +32450,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          if let Err(e) = self.create_media_player(&resource) {
              error!("Create media player error {:?}", e);
              self.resource_selection_algorithm_failure_steps(cx);
-@@ -1638,6 +1693,23 @@ impl HTMLMediaElement {
+@@ -1638,6 +1699,23 @@ impl HTMLMediaElement {
  
          // Step 5. Run the appropriate steps from the following list:
          match resource {
@@ -31099,7 +32474,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
              Resource::Url(url) => {
                  // Step 5.remote.1. Optionally, run the following substeps. This is the expected
                  // behavior if the user agent intends to not attempt to fetch the resource until the
-@@ -1689,26 +1761,18 @@ impl HTMLMediaElement {
+@@ -1689,26 +1767,18 @@ impl HTMLMediaElement {
                  if let Some(ref src_object) = *self.src_object.borrow() {
                      match src_object {
                          SrcObject::Blob(blob) => {
@@ -31133,7 +32508,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
                              }
                          },
                      }
-@@ -1775,7 +1839,7 @@ impl HTMLMediaElement {
+@@ -1775,7 +1845,7 @@ impl HTMLMediaElement {
              }));
      }
  
@@ -31142,7 +32517,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          self.error.get().is_some()
      }
  
-@@ -1866,8 +1930,9 @@ impl HTMLMediaElement {
+@@ -1866,8 +1936,9 @@ impl HTMLMediaElement {
                  current_fetch_context.cancel(CancelReason::Abort);
              }
  
@@ -31153,7 +32528,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
  
              // Step 7.4. Forget the media element's media-resource-specific tracks.
              self.AudioTracks(cx).clear();
-@@ -1913,7 +1978,11 @@ impl HTMLMediaElement {
+@@ -1913,7 +1984,11 @@ impl HTMLMediaElement {
          }
  
          // Step 8. Set the playbackRate attribute to the value of the defaultPlaybackRate attribute.
@@ -31166,7 +32541,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
  
          // Step 9. Set the error attribute to null and the can autoplay flag to true.
          self.error.set(None);
-@@ -2174,6 +2243,22 @@ impl HTMLMediaElement {
+@@ -2174,6 +2249,22 @@ impl HTMLMediaElement {
          // playback position must also be after the current playback position.
          // TODO: Note that servo-media with gstreamer does not support inaccurate seeking for now.
  
@@ -31189,7 +32564,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          // Step 10. Queue a media element task given the media element to fire an event named
          // seeking at the element.
          self.queue_media_element_task_to_fire_event(atom!("seeking"));
-@@ -2218,6 +2303,17 @@ impl HTMLMediaElement {
+@@ -2218,6 +2309,17 @@ impl HTMLMediaElement {
          // Step 17. Queue a media element task given the media element to fire an event named seeked
          // at the element.
          self.queue_media_element_task_to_fire_event(atom!("seeked"));
@@ -31207,7 +32582,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
      }
  
      /// <https://html.spec.whatwg.org/multipage/#poster-frame>
-@@ -2231,6 +2327,83 @@ impl HTMLMediaElement {
+@@ -2231,6 +2333,83 @@ impl HTMLMediaElement {
          self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
      }
  
@@ -31291,7 +32666,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
      fn player_id(&self) -> Option<usize> {
          self.player
              .borrow()
-@@ -2250,6 +2423,7 @@ impl HTMLMediaElement {
+@@ -2250,6 +2429,7 @@ impl HTMLMediaElement {
                      return Err(());
                  }
              },
@@ -31299,7 +32674,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
              _ => StreamType::Seekable,
          };
  
-@@ -2282,8 +2456,13 @@ impl HTMLMediaElement {
+@@ -2282,8 +2462,13 @@ impl HTMLMediaElement {
              .to_sendable();
  
          let shared_player_id_clone = shared_player_id.clone();
@@ -31313,7 +32688,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
              let weak_event_handler = weak_event_handler.clone();
  
              let shared_player_id_clone = shared_player_id_clone.clone();
-@@ -2302,6 +2481,21 @@ impl HTMLMediaElement {
+@@ -2302,6 +2487,30 @@ impl HTMLMediaElement {
              }));
          })
          .unwrap();
@@ -31321,8 +32696,17 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
 +        // When a frame can be seen it is the turn of the next.
 +        let waiting_frame = self.video_renderer.lock().unwrap().waiting();
 +        let next_frame = action_callback.clone();
++        let weak_video_renderer = Arc::downgrade(&self.video_renderer);
 +        if let Ok(rendered) = generic_channel::GenericCallback::new(move |_| {
 +            if waiting_frame.rendered() {
++                // This is the thread that paints, and whoever has the renderer may be waiting
++                // for it. If so, let the page do it.
++                if let Some(renderer) = weak_video_renderer.upgrade() &&
++                    let Ok(renderer) = renderer.try_lock()
++                {
++                    renderer.show_waiting_frame();
++                    return;
++                }
 +                let _ = next_frame.send(PlayerEvent::VideoFrameUpdated);
 +            }
 +        }) {
@@ -31335,7 +32719,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          let player = ServoMedia::get().create_player(
              &client_context_id,
              stream_type,
-@@ -2370,6 +2564,10 @@ impl HTMLMediaElement {
+@@ -2370,6 +2579,10 @@ impl HTMLMediaElement {
              error!("Could not stop player: {error:?}");
          }
  
@@ -31346,7 +32730,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          *self.player.borrow_mut() = None;
          self.video_renderer.lock().unwrap().reset();
          *self.event_handler.borrow_mut() = None;
-@@ -2399,7 +2597,7 @@ impl HTMLMediaElement {
+@@ -2399,7 +2612,7 @@ impl HTMLMediaElement {
      fn direction_of_playback(&self) -> PlaybackDirection {
          // If the element's playbackRate is positive or zero, then the direction of playback is
          // forwards. Otherwise, it is backwards.
@@ -31355,7 +32739,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
              PlaybackDirection::Forwards
          } else {
              PlaybackDirection::Backwards
-@@ -2422,8 +2620,10 @@ impl HTMLMediaElement {
+@@ -2422,8 +2635,10 @@ impl HTMLMediaElement {
              // direction of playback is forwards, and the media element does not have a loop
              // attribute specified.
              PlaybackDirection::Forwards => {
@@ -31368,7 +32752,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
              },
              // Or: The current playback position is the earliest possible position, and the
              // direction of playback is backwards.
-@@ -2462,34 +2662,44 @@ impl HTMLMediaElement {
+@@ -2462,34 +2677,44 @@ impl HTMLMediaElement {
                      return;
                  }
  
@@ -31435,7 +32819,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
      }
  
      /// <https://html.spec.whatwg.org/multipage/#reaches-the-end>
-@@ -2510,6 +2720,12 @@ impl HTMLMediaElement {
+@@ -2510,6 +2735,12 @@ impl HTMLMediaElement {
              return;
          }
  
@@ -31448,7 +32832,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          match self.direction_of_playback() {
              PlaybackDirection::Forwards => self.end_of_playback_in_forwards_direction(cx),
              PlaybackDirection::Backwards => self.end_of_playback_in_backwards_direction(),
-@@ -2707,12 +2923,15 @@ impl HTMLMediaElement {
+@@ -2707,12 +2938,15 @@ impl HTMLMediaElement {
          // in principle infinite), update the duration attribute to the value positive Infinity.
          // Note: The user agent will queue a media element task given the media element to fire an
          // event named durationchange at the element at this point.
@@ -31470,7 +32854,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
  
          // Step 5. For video elements, set the videoWidth and videoHeight attributes, and queue a
          // media element task given the media element to fire an event named resize at the media
-@@ -2782,8 +3001,10 @@ impl HTMLMediaElement {
+@@ -2782,8 +3016,10 @@ impl HTMLMediaElement {
      }
  
      fn playback_duration_changed(&self, duration: Option<Duration>) {
@@ -31482,7 +32866,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          if self.duration.get() == duration {
              return;
          }
-@@ -2805,7 +3026,127 @@ impl HTMLMediaElement {
+@@ -2805,7 +3041,127 @@ impl HTMLMediaElement {
          }
      }
  
@@ -31610,7 +32994,24 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          let Some(video_element) = self.downcast::<HTMLVideoElement>() else {
              return;
          };
-@@ -2893,6 +3234,14 @@ impl HTMLMediaElement {
+@@ -2829,11 +3185,16 @@ impl HTMLMediaElement {
+                 Some(frame.height as u32),
+             ) {
+                 self.queue_media_element_task_to_fire_event(atom!("resize"));
++            } else if self.painted_frame.get() == Some((frame.image_key, self.show_poster.get())) {
++                // The new contents of an image that the page already has are painted without it.
++                return;
+             } else {
+                 // If the natural dimensions have not been changed, the node should be marked as
+                 // damaged to force a repaint with the new frame contents.
+                 self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+             }
++            self.painted_frame
++                .set(Some((frame.image_key, self.show_poster.get())));
+         }
+     }
+ 
+@@ -2893,6 +3254,14 @@ impl HTMLMediaElement {
              return;
          }
  
@@ -31625,7 +33026,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          let _ = self
              .played
              .borrow_mut()
-@@ -2910,6 +3259,7 @@ impl HTMLMediaElement {
+@@ -2910,6 +3279,7 @@ impl HTMLMediaElement {
          // > then the user agent must wait for the steps to complete, and then must immediately rerun the steps.
          // > These steps are thus run as often as possible or needed.
          self.time_marches_on(cx, PlaybackPositionWasMoved::NormalPlayback);
@@ -31633,7 +33034,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
  
          let media_position_state =
              MediaPositionState::new(self.duration.get(), self.playback_rate.get(), position);
-@@ -2946,13 +3296,17 @@ impl HTMLMediaElement {
+@@ -2946,13 +3316,17 @@ impl HTMLMediaElement {
          match *state {
              PlaybackState::Paused => {
                  media_session_playback_state = MediaSessionPlaybackState::Paused;
@@ -31653,7 +33054,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
                      self.change_ready_state(cx, ReadyState::HaveEnoughData);
                  }
              },
-@@ -2975,6 +3329,9 @@ impl HTMLMediaElement {
+@@ -2975,6 +3349,9 @@ impl HTMLMediaElement {
      }
  
      fn seekable(&self) -> TimeRangesContainer {
@@ -31663,7 +33064,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          let mut seekable = TimeRangesContainer::default();
          if let Some(ref player) = *self.player.borrow() {
              let ranges = player.lock().unwrap().seekable();
-@@ -2985,6 +3342,17 @@ impl HTMLMediaElement {
+@@ -2985,6 +3362,17 @@ impl HTMLMediaElement {
          seekable
      }
  
@@ -31681,7 +33082,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
      /// <https://html.spec.whatwg.org/multipage/#earliest-possible-position>
      fn earliest_possible_position(&self) -> f64 {
          self.seekable()
-@@ -3081,7 +3449,18 @@ impl HTMLMediaElement {
+@@ -3081,7 +3469,18 @@ impl HTMLMediaElement {
          cx: &mut JSContext,
          audio_renderer: Option<Arc<Mutex<dyn AudioRenderer>>>,
      ) {
@@ -31701,7 +33102,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
  
          let had_player = {
              if let Some(ref player) = *self.player.borrow() {
-@@ -3372,7 +3751,13 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3372,7 +3771,13 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-srcobject>
      fn SetSrcObject(&self, cx: &mut JSContext, value: Option<MediaStreamOrBlob>) {
@@ -31715,7 +33116,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          self.media_element_load_algorithm(cx);
      }
  
-@@ -3380,13 +3765,13 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3380,13 +3785,13 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
      // > The attribute's missing value default and invalid value default are both implementation-defined,
      // though the Metadata state is suggested as a compromise between reducing server load and providing
      // an optimal user experience.
@@ -31736,7 +33137,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
  
      // https://html.spec.whatwg.org/multipage/#attr-media-preload
      make_setter!(SetPreload, "preload");
-@@ -3467,6 +3852,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3467,6 +3872,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-defaultplaybackrate>
      fn GetDefaultPlaybackRate(&self) -> Fallible<Finite<f64>> {
@@ -31746,7 +33147,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          Ok(Finite::wrap(self.default_playback_rate.get()))
      }
  
-@@ -3482,7 +3870,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3482,7 +3890,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
              )));
          }
  
@@ -31756,7 +33157,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
              return Ok(());
          }
  
-@@ -3497,6 +3886,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3497,6 +3906,9 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-playbackrate>
      fn GetPlaybackRate(&self) -> Fallible<Finite<f64>> {
@@ -31766,7 +33167,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          Ok(Finite::wrap(self.playback_rate.get()))
      }
  
-@@ -3514,7 +3906,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3514,7 +3926,8 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
              )));
          }
  
@@ -31776,7 +33177,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
              return Ok(());
          }
  
-@@ -3558,6 +3951,10 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3558,6 +3971,10 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-currenttime>
      fn SetCurrentTime(&self, _cx: &mut JSContext, time: Finite<f64>) {
@@ -31787,7 +33188,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          if self.ready_state.get() == ReadyState::HaveNothing {
              self.default_playback_start_position.set(*time);
          } else {
-@@ -3579,11 +3976,20 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3579,11 +3996,20 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-fastseek>
      fn FastSeek(&self, time: Finite<f64>) {
@@ -31809,7 +33210,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
          TimeRanges::new(cx, self.global().as_window(), self.played.borrow().clone())
      }
  
-@@ -3594,14 +4000,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
+@@ -3594,14 +4020,7 @@ impl HTMLMediaElementMethods<crate::DomTypeHolder> for HTMLMediaElement {
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-buffered>
      fn Buffered(&self, cx: &mut JSContext) -> DomRoot<TimeRanges> {
@@ -31825,7 +33226,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
      }
  
      /// <https://html.spec.whatwg.org/multipage/#dom-media-audiotracks>
-@@ -3728,6 +4127,11 @@ impl VirtualMethods for HTMLMediaElement {
+@@ -3728,6 +4147,11 @@ impl VirtualMethods for HTMLMediaElement {
                  // If a src attribute of a media element is set or changed, the user agent must invoke
                  // the media element's media element load algorithm (Removing the src attribute does
                  // not do this, even if there are source elements present).
@@ -31837,7 +33238,7 @@ index ad79211ecbe6b2b9e16f0f36076c97e80852e69c..7fd0abdfd1256697f8eb576ffd252b33
                  if !mutation.is_removal() {
                      self.media_element_load_algorithm(cx);
                  }
-@@ -4411,6 +4815,7 @@ impl HTMLMediaElementEventHandler {
+@@ -4411,6 +4835,7 @@ impl HTMLMediaElementEventHandler {
                  element.fetch_request(cx, Some(offset), Some(seek_lock))
              },
              PlayerEvent::SeekDone(position) => element.playback_seek_done(cx, position),
@@ -31882,7 +33283,7 @@ index a74ab804123e40c8704b27373123f75f4fa84b3d..c629483ec2644f1fb7e28c72e08b187c
      fn VideoWidth(&self) -> u32 {
          if self.htmlmediaelement.get_ready_state() == ReadyState::HaveNothing {
 diff --git a/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs b/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
-index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891426051c7 100644
+index e549e7043f97a412c9f85e0c2c6febe6500bd468..731e63d094ff22096d0d7478b3cf73a926fe8267 100644
 --- a/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
 +++ b/components/script/dom/html/embedded_content/media_elements/media_frame_renderer.rs
 @@ -2,7 +2,10 @@
@@ -31896,7 +33297,7 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
  
  use euclid::default::Size2D;
  use layout_api::MediaFrame;
-@@ -68,6 +71,90 @@ impl FrameHolder {
+@@ -68,6 +71,116 @@ impl FrameHolder {
      }
  }
  
@@ -31906,6 +33307,9 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
 +
 +/// Nothing is painted while the page cannot be seen, so do not wait forever.
 +const LOST_FRAME: Duration = Duration::from_secs(1);
++
++/// Anything longer than this is an interruption, and not what frames usually take.
++const LONGEST_DELAY: Duration = Duration::from_millis(200);
 +
 +/// The frame that waits to be shown. If the computer cannot paint them all, a new one takes the
 +/// place of the one that was waiting: they do not pile up, and what is seen is what is heard.
@@ -31918,11 +33322,21 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
 +
 +#[derive(Default)]
 +struct WaitingState {
-+    next: Option<(ImageKey, ImageDescriptor, Arc<Vec<u8>>)>,
-+    sent: VecDeque<Instant>,
++    next: Option<NextFrame>,
++    /// When each one that is on its way was given to this, and when it was sent.
++    sent: VecDeque<(Instant, Instant)>,
++    /// What it takes to see a frame, on average.
++    delay: Duration,
 +    last_rendered: Option<Instant>,
 +    total: u32,
 +    dropped: u32,
++}
++
++struct NextFrame {
++    key: ImageKey,
++    descriptor: ImageDescriptor,
++    data: Arc<Vec<u8>>,
++    given: Instant,
 +}
 +
 +impl WaitingFrame {
@@ -31940,9 +33354,16 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
 +    /// for the renderer. Returns whether there is another frame to show.
 +    pub(crate) fn rendered(&self) -> bool {
 +        let mut state = self.state.lock().unwrap();
-+        state.sent.pop_front();
++        if let Some((given, _)) = state.sent.pop_front() {
++            let delay = given.elapsed().min(LONGEST_DELAY);
++            state.delay = (state.delay * 15 + delay) / 16;
++        }
 +        state.last_rendered = Some(Instant::now());
 +        state.next.is_some()
++    }
++
++    fn delay(&self) -> Duration {
++        self.state.lock().unwrap().delay
 +    }
 +
 +    /// The frames that there have been, and those that nobody could see.
@@ -31954,7 +33375,13 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
 +    fn put(&self, key: ImageKey, descriptor: ImageDescriptor, data: Arc<Vec<u8>>) {
 +        let mut state = self.state.lock().unwrap();
 +        // If nothing is being painted, the page is not in view and nobody misses them.
-+        if state.next.replace((key, descriptor, data)).is_some()
++        let next = NextFrame {
++            key,
++            descriptor,
++            data,
++            given: Instant::now(),
++        };
++        if state.next.replace(next).is_some()
 +            && state
 +                .last_rendered
 +                .is_some_and(|time| time.elapsed() < LOST_FRAME / 2)
@@ -31964,22 +33391,22 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
 +    }
 +
 +    /// The next one if it can be sent now. An error if it has to wait.
-+    fn take(&self) -> Result<Option<(ImageKey, ImageDescriptor, Arc<Vec<u8>>)>, ()> {
++    fn take(&self) -> Result<Option<NextFrame>, ()> {
 +        let mut state = self.state.lock().unwrap();
 +        while state
 +            .sent
 +            .front()
-+            .is_some_and(|time| time.elapsed() > LOST_FRAME)
++            .is_some_and(|(_, sent)| sent.elapsed() > LOST_FRAME)
 +        {
 +            state.sent.pop_front();
 +        }
-+        if state.next.is_none() {
++        let Some(given) = state.next.as_ref().map(|next| next.given) else {
 +            return Ok(None);
-+        }
++        };
 +        if state.sent.len() >= FRAMES_ON_THEIR_WAY {
 +            return Err(());
 +        }
-+        state.sent.push_back(Instant::now());
++        state.sent.push_back((given, Instant::now()));
 +        Ok(state.next.take())
 +    }
 +}
@@ -31987,7 +33414,7 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
  #[derive(MallocSizeOf)]
  pub(crate) struct MediaFrameRenderer {
      webview_id: WebViewId,
-@@ -80,6 +167,10 @@ pub(crate) struct MediaFrameRenderer {
+@@ -80,6 +193,10 @@ pub(crate) struct MediaFrameRenderer {
      old_frame: Option<ImageKey>,
      very_old_frame: Option<ImageKey>,
      current_frame_holder: Option<FrameHolder>,
@@ -31998,7 +33425,7 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
      /// <https://html.spec.whatwg.org/multipage/#poster-frame>
      poster_frame: Option<MediaFrame>,
  }
-@@ -100,6 +191,8 @@ impl MediaFrameRenderer {
+@@ -100,6 +217,8 @@ impl MediaFrameRenderer {
              old_frame: None,
              very_old_frame: None,
              current_frame_holder: None,
@@ -32007,7 +33434,7 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
              poster_frame: None,
          }
      }
-@@ -108,6 +201,40 @@ impl MediaFrameRenderer {
+@@ -108,6 +227,45 @@ impl MediaFrameRenderer {
          self.current_frame
      }
  
@@ -32026,9 +33453,14 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
 +            return true;
 +        };
 +        match self.waiting.take() {
-+            Ok(Some((key, descriptor, data))) => {
++            Ok(Some(NextFrame {
++                key,
++                descriptor,
++                data,
++                ..
++            })) => {
 +                self.paint_api.update_images_and_notify(
-+                    self.webview_id.into(),
++                    self.webview_id,
 +                    smallvec::smallvec![ImageUpdate::UpdateImage(
 +                        key,
 +                        descriptor,
@@ -32048,7 +33480,7 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
      pub(crate) fn poster_frame(&self) -> Option<MediaFrame> {
          self.poster_frame
      }
-@@ -182,6 +309,9 @@ impl MediaFrameRenderer {
+@@ -182,6 +340,9 @@ impl MediaFrameRenderer {
          }
  
          self.current_frame_holder = None;
@@ -32058,7 +33490,7 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
  
          let mut updates = smallvec::smallvec![];
  
-@@ -228,6 +358,11 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+@@ -228,6 +389,12 @@ impl VideoFrameRenderer for MediaFrameRenderer {
              return;
          }
  
@@ -32067,10 +33499,11 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
 +            state.total = state.total.wrapping_add(1);
 +        }
 +
++        let mut show_now = false;
          let mut updates = smallvec::smallvec![];
  
          if let Some(old_image_key) =
-@@ -249,14 +384,8 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+@@ -249,14 +416,11 @@ impl VideoFrameRenderer for MediaFrameRenderer {
                      current_frame.height == frame.get_height() =>
              {
                  if !frame.is_gl_texture() {
@@ -32084,10 +33517,13 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
 -                    ));
 +                    self.waiting
 +                        .put(current_frame.image_key, descriptor, frame.get_data());
++                    // The page has this image already, so there is no need to wait for it: it
++                    // may be busy with something else.
++                    show_now = self.rendered.is_some();
                  }
  
                  self.current_frame_holder
-@@ -268,6 +397,8 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+@@ -268,6 +432,8 @@ impl VideoFrameRenderer for MediaFrameRenderer {
                  }
              },
              Some(current_frame) => {
@@ -32096,7 +33532,7 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
                  self.old_frame = Some(current_frame.image_key);
  
                  let Some(new_image_key) =
-@@ -362,7 +493,15 @@ impl VideoFrameRenderer for MediaFrameRenderer {
+@@ -362,7 +528,22 @@ impl VideoFrameRenderer for MediaFrameRenderer {
                  ));
              },
          }
@@ -32106,6 +33542,13 @@ index e549e7043f97a412c9f85e0c2c6febe6500bd468..719e43d912eb2c0049a0a501f4c7d891
 +            self.paint_api
 +                .update_images(self.webview_id.into(), updates);
 +        }
++        if show_now {
++            self.show_waiting_frame();
++        }
++    }
++
++    fn delay(&self) -> Duration {
++        self.waiting.delay()
 +    }
 +
 +    fn add_late_frames(&mut self, count: u32) {
@@ -52409,7 +53852,7 @@ index d13c3180c79bf86a417fe2dbbc1002d7ccd5a186..e668b0e5784961d6f45e30403b968ef3
          Vector2D::new(
              Self::calculate_scroll_position_one_axis(
 diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
-index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c7d6d4465 100644
+index 8627df2b122a3f6748aab75e04c76e46732a83c8..54d7b9bc09774637fe3eeec34c05552613143050 100644
 --- a/components/script/dom/window/window.rs
 +++ b/components/script/dom/window/window.rs
 @@ -5,7 +5,7 @@
@@ -52520,7 +53963,17 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
      #[cfg(feature = "bluetooth")]
      test_runner: MutNullableDom<TestRunner>,
  
-@@ -472,6 +493,10 @@ pub(crate) struct Window {
+@@ -448,6 +469,9 @@ pub(crate) struct Window {
+     #[no_trace]
+     paint_api: CrossProcessPaintApi,
+ 
++    /// Whether the renderer knows that this document can prevent the scroll of the wheel.
++    has_blocking_wheel_listeners: Cell<bool>,
++
+     /// The [`UserScript`]s added via `UserContentManager`. These are potentially shared with other
+     /// `WebView`s in this `ScriptThread`.
+     #[no_trace]
+@@ -472,6 +496,10 @@ pub(crate) struct Window {
      /// <https://dom.spec.whatwg.org/#window-current-event>
      current_event: MutNullableDom<Event>,
  
@@ -52531,7 +53984,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
      /// <https://w3c.github.io/reporting/#windoworworkerglobalscope-registered-reporting-observer-list>
      reporting_observer_list: DomRefCell<Vec<Dom<ReportingObserver>>>,
  
-@@ -574,6 +599,7 @@ impl Window {
+@@ -574,6 +602,7 @@ impl Window {
  
      fn clear_js_runtime_common(&self) {
          self.stop_geolocation_watches();
@@ -52539,7 +53992,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
          self.as_global_scope()
              .remove_web_messaging_and_dedicated_workers_infra();
          self.current_state.set(WindowState::Zombie);
-@@ -599,6 +625,60 @@ impl Window {
+@@ -599,6 +628,60 @@ impl Window {
          }
      }
  
@@ -52600,7 +54053,22 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
      /// The `Geolocation` object of this `Window`'s `Navigator`.
      pub(crate) fn maybe_geolocation(&self) -> Option<DomRoot<Geolocation>> {
          self.navigator.get()?.maybe_geolocation()
-@@ -1957,6 +2037,32 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+@@ -885,6 +968,14 @@ impl Window {
+         let _ = std::mem::replace(&mut *self.pending_image_callbacks.borrow_mut(), images);
+     }
+ 
++    /// A listener that can prevent the scroll of the wheel has been added in this document.
++    pub(crate) fn notify_blocking_wheel_listener(&self) {
++        if !self.has_blocking_wheel_listeners.replace(true) {
++            self.paint_api()
++                .has_blocking_wheel_listeners(self.webview_id(), self.pipeline_id());
++        }
++    }
++
+     pub(crate) fn paint_api(&self) -> &CrossProcessPaintApi {
+         &self.paint_api
+     }
+@@ -1957,6 +2048,32 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
          base64_atob(atob)
      }
  
@@ -52633,7 +54101,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
      /// <https://html.spec.whatwg.org/multipage/#dom-window-requestanimationframe>
      fn RequestAnimationFrame(
          &self,
-@@ -2532,6 +2638,10 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
+@@ -2532,6 +2649,10 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
  }
  
  impl Window {
@@ -52644,7 +54112,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
      pub(crate) fn scroll_offset(&self, cx: &mut JSContext) -> Vector2D<f32, LayoutPixel> {
          self.scroll_offset_query_with_external_scroll_id(cx, self.pipeline_id().root_scroll_id())
      }
-@@ -2663,7 +2773,12 @@ impl Window {
+@@ -2663,7 +2784,12 @@ impl Window {
          // Step 10: If position is the same as the viewport’s current scroll position, and
          // the viewport does not have an ongoing smooth scroll, abort these steps.
          let scroll_offset = self.scroll_offset(cx);
@@ -52658,7 +54126,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
              return;
          }
  
-@@ -2688,11 +2803,11 @@ impl Window {
+@@ -2688,11 +2814,11 @@ impl Window {
          x: f32,
          y: f32,
          scroll_id: ExternalScrollId,
@@ -52672,7 +54140,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
  
          // Step 2. Resolve all pending scroll Promises whose scroll container is box with
          // an interrupted scroll result.
-@@ -2711,13 +2826,24 @@ impl Window {
+@@ -2711,13 +2837,24 @@ impl Window {
          // * behavior is smooth
          // then perform a smooth scroll of box to position; otherwise, perform an instant
          // scroll of box to position.
@@ -52704,7 +54172,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
          if reflow_phases_run.needs_frame() {
              self.paint_api()
                  .generate_frame(vec![self.webview_id().into()]);
-@@ -2883,6 +3009,8 @@ impl Window {
+@@ -2883,6 +3020,8 @@ impl Window {
                  None
              };
  
@@ -52713,7 +54181,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
          // Send new document and relevant styles to layout.
          let reflow = ReflowRequest {
              document: document.upcast::<Node>().to_trusted_node_address(),
-@@ -2946,6 +3074,16 @@ impl Window {
+@@ -2946,6 +3085,16 @@ impl Window {
  
          document.update_animations_post_reflow();
  
@@ -52730,7 +54198,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
          (
              reflow_result.reflow_phases_run,
              reflow_result.reflow_statistics,
-@@ -3227,6 +3365,18 @@ impl Window {
+@@ -3227,6 +3376,18 @@ impl Window {
              .query_box_areas(node.to_trusted_node_address(), area)
      }
  
@@ -52749,7 +54217,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
      pub(crate) fn client_rect_query(&self, cx: &mut JSContext, node: &Node) -> Rect<i32, CSSPixel> {
          self.layout_reflow(cx, QueryMsg::ClientRectQuery);
          self.layout
-@@ -3294,6 +3444,16 @@ impl Window {
+@@ -3294,6 +3455,16 @@ impl Window {
  
      /// <https://drafts.csswg.org/cssom-view/#scroll-an-element>
      // TODO(stevennovaryo): Need to update the scroll API to follow the spec since it is quite outdated.
@@ -52766,7 +54234,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
      pub(crate) fn scroll_an_element(
          &self,
          cx: &mut JSContext,
-@@ -3302,13 +3462,7 @@ impl Window {
+@@ -3302,13 +3473,7 @@ impl Window {
          y: f32,
          behavior: ScrollBehavior,
      ) {
@@ -52781,7 +54249,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
  
          // Step 6.
          // > Perform a scroll of box to position, element as the associated element and behavior as
-@@ -3660,13 +3814,9 @@ impl Window {
+@@ -3660,13 +3825,9 @@ impl Window {
      pub(crate) fn refresh_theme(&self) {
          // The theme is chosen in this order of precedence:
          //  1. The devtools theme override
@@ -52797,7 +54265,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
          if !self.layout_mut().set_theme(new_theme) {
              return;
          }
-@@ -3744,11 +3894,22 @@ impl Window {
+@@ -3744,11 +3905,22 @@ impl Window {
          self.Document().title_changed();
      }
  
@@ -52820,7 +54288,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
      pub(crate) fn is_top_level(&self) -> bool {
          self.parent_info.is_none()
      }
-@@ -4080,8 +4241,9 @@ impl Window {
+@@ -4080,8 +4252,9 @@ impl Window {
          for node in pending_svg_element_for_serialization.into_iter() {
              let node = unsafe { from_untrusted_node_address(node) };
              let svg = node.downcast::<SVGSVGElement>().unwrap();
@@ -52832,7 +54300,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
          }
      }
  
-@@ -4132,6 +4294,13 @@ impl Window {
+@@ -4132,6 +4305,13 @@ impl Window {
          }
      }
  
@@ -52846,7 +54314,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
      /// <https://html.spec.whatwg.org/multipage/#consume-user-activation>
      pub(crate) fn consume_user_activation(&self) {
          // Step 1.
-@@ -4286,6 +4455,7 @@ impl Window {
+@@ -4286,6 +4466,7 @@ impl Window {
              viewport_details_at_last_resize_steps: Cell::new(viewport_details),
              viewport_details: Cell::new(viewport_details),
              layout_blocker: Cell::new(LayoutBlocker::WaitingForParse),
@@ -52854,7 +54322,7 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
              current_state: Cell::new(WindowState::Alive),
              #[cfg(feature = "devtools")]
              devtools_marker_sender: Default::default(),
-@@ -4293,6 +4463,9 @@ impl Window {
+@@ -4293,6 +4474,9 @@ impl Window {
              devtools_markers: Default::default(),
              error_reporter,
              media_query_lists: DOMTracker::new(),
@@ -52864,7 +54332,13 @@ index 8627df2b122a3f6748aab75e04c76e46732a83c8..2eaff8477fc075a18bf45fe106d25c4c
              #[cfg(feature = "bluetooth")]
              test_runner: Default::default(),
              #[cfg(feature = "webgl")]
-@@ -4317,6 +4490,8 @@ impl Window {
+@@ -4312,11 +4496,14 @@ impl Window {
+             paint_worklet: Default::default(),
+             exists_mut_observer: Cell::new(false),
+             paint_api,
++            has_blocking_wheel_listeners: Cell::new(false),
+             user_scripts,
+             player_context,
              throttled: Cell::new(false),
              layout_marker: DomRefCell::new(Rc::new(Cell::new(true))),
              current_event: MutNullableDom::new(None),
@@ -53308,7 +54782,7 @@ index b22a964bf48db4243f9ec8d58fb61aae66c0da24..b753586914b51da28288e0e63ed14c6c
      }
  }
 diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
-index be6202515a837f0e2d99a6d43ef68fc63181e78c..7b909af4d40adf274ec835cecbb56c53876c213f 100644
+index be6202515a837f0e2d99a6d43ef68fc63181e78c..543e2e1f957677be05739670a447ae8cb54f991f 100644
 --- a/components/script/event_loop/script_thread.rs
 +++ b/components/script/event_loop/script_thread.rs
 @@ -90,7 +90,7 @@ use servo_base::cross_process_instant::CrossProcessInstant;
@@ -53604,7 +55078,20 @@ index be6202515a837f0e2d99a6d43ef68fc63181e78c..7b909af4d40adf274ec835cecbb56c53
                  // If the font load did not succeed then this message only serves to bump the script thread
                  // so it attempts to resolve the document.fonts.ready promise. This happens as a result
                  // of processing this message, so there's nothing more to do.
-@@ -2032,6 +2127,7 @@ impl ScriptThread {
+@@ -1915,6 +2010,12 @@ impl ScriptThread {
+                 self.handle_css_error_reporting(pipeline_id, filename, line, column, msg)
+             },
+             ScriptThreadMessage::Reload(pipeline_id) => self.handle_reload(cx, pipeline_id),
++            ScriptThreadMessage::AbortDocument(pipeline_id) => {
++                let document = self.documents.borrow().find_document(pipeline_id);
++                if let Some(document) = document {
++                    document.abort_a_document_and_its_descendants(cx, AbortReason::Navigate);
++                }
++            },
+             ScriptThreadMessage::Resize(id, size, size_type) => {
+                 self.handle_resize_message(id, size, size_type);
+             },
+@@ -2032,6 +2133,7 @@ impl ScriptThread {
              return;
          };
  
@@ -53612,7 +55099,7 @@ index be6202515a837f0e2d99a6d43ef68fc63181e78c..7b909af4d40adf274ec835cecbb56c53
          self.profile_event(
              ScriptThreadEventCategory::SetScrollState,
              Some(pipeline_id),
-@@ -2045,7 +2141,7 @@ impl ScriptThread {
+@@ -2045,7 +2147,7 @@ impl ScriptThread {
          window
              .Document()
              .event_handler()
@@ -53621,7 +55108,7 @@ index be6202515a837f0e2d99a6d43ef68fc63181e78c..7b909af4d40adf274ec835cecbb56c53
      }
  
      #[cfg(feature = "webgpu")]
-@@ -3224,7 +3320,14 @@ impl ScriptThread {
+@@ -3224,7 +3326,14 @@ impl ScriptThread {
              _ => false,
          };
  
@@ -53637,7 +55124,7 @@ index be6202515a837f0e2d99a6d43ef68fc63181e78c..7b909af4d40adf274ec835cecbb56c53
              // If we have an existing window that is being navigated:
              if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
                  let window_proxy = window.window_proxy();
-@@ -3396,6 +3499,24 @@ impl ScriptThread {
+@@ -3396,6 +3505,24 @@ impl ScriptThread {
          });
      }
  
@@ -53662,7 +55149,7 @@ index be6202515a837f0e2d99a6d43ef68fc63181e78c..7b909af4d40adf274ec835cecbb56c53
      /// Handles a Web font being loaded. Does nothing if the page no longer exists.
      fn handle_web_font_loaded(&self, no_gc: &NoGC, pipeline_id: PipelineId) {
          let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
-@@ -3738,6 +3859,7 @@ impl ScriptThread {
+@@ -3738,6 +3865,7 @@ impl ScriptThread {
          //   navigation start time set to navigationParams's response's timing
          //   info's start time.
          document.set_navigation_start(incomplete.navigation_start);
@@ -53670,7 +55157,7 @@ index be6202515a837f0e2d99a6d43ef68fc63181e78c..7b909af4d40adf274ec835cecbb56c53
  
          let referrer_policy = metadata
              .headers
-@@ -4211,8 +4333,12 @@ impl ScriptThread {
+@@ -4211,8 +4339,12 @@ impl ScriptThread {
              false,
              self.resource_threads.core_thread.clone(),
          );
@@ -53685,7 +55172,7 @@ index be6202515a837f0e2d99a6d43ef68fc63181e78c..7b909af4d40adf274ec835cecbb56c53
          self.incomplete_loads.borrow_mut().push(incomplete);
      }
  
-@@ -4404,8 +4530,12 @@ impl ScriptThread {
+@@ -4404,8 +4536,12 @@ impl ScriptThread {
              false,
              self.resource_threads.core_thread.clone(),
          );
@@ -53867,7 +55354,7 @@ index d5903710b60cff3664b7a3f2b093b3ee8e33e9ca..d38f1a66e5a673c907898f90d6442689
  mod engine;
  mod event_loop;
 diff --git a/components/script/messaging.rs b/components/script/messaging.rs
-index c33b978c31cc369c56194dc26f182ab5b5a66f13..d0e3779e7b901c61dd88592b40881bd797c893d6 100644
+index c33b978c31cc369c56194dc26f182ab5b5a66f13..980cefda1961be04d557bcc659eb80d3a8c14b72 100644
 --- a/components/script/messaging.rs
 +++ b/components/script/messaging.rs
 @@ -60,9 +60,6 @@ impl MixedMessage {
@@ -53880,6 +55367,14 @@ index c33b978c31cc369c56194dc26f182ab5b5a66f13..d0e3779e7b901c61dd88592b40881bd7
                  ScriptThreadMessage::StopDelayingLoadEventsMode(id) => Some(*id),
                  ScriptThreadMessage::SpawnPipeline(new_pipeline_info) => new_pipeline_info
                      .parent_info
+@@ -97,6 +94,7 @@ impl MixedMessage {
+                 #[cfg(feature = "devtools")]
+                 ScriptThreadMessage::ReportCSSError(id, ..) => Some(*id),
+                 ScriptThreadMessage::Reload(id, ..) => Some(*id),
++                ScriptThreadMessage::AbortDocument(id) => Some(*id),
+                 ScriptThreadMessage::PaintMetric(id, ..) => Some(*id),
+                 ScriptThreadMessage::ExitFullScreen(id, ..) => Some(*id),
+                 ScriptThreadMessage::MediaSessionAction(..) => None,
 diff --git a/components/script/navigation.rs b/components/script/navigation.rs
 index 657569cbab1329ba1893e8cf97b867f7bca16404..5519fe28a2031c1b54bada2e3e0531e80c153ecb 100644
 --- a/components/script/navigation.rs
@@ -56474,10 +57969,18 @@ index 050b533c2e6fdbf382ef666c2463ad3e0247e220..8585042143d818af00063b908536676d
                  ));
              };
 diff --git a/components/servo/lib.rs b/components/servo/lib.rs
-index 71e2d2f133fb188350127ac907b8c1efda24eead..eb75dac498faa41401daa194120e4f1a735eb87a 100644
+index 71e2d2f133fb188350127ac907b8c1efda24eead..be199f4f7f83ccb9e1ecd59587d9906d719139a5 100644
 --- a/components/servo/lib.rs
 +++ b/components/servo/lib.rs
-@@ -96,6 +96,9 @@ pub use servo_base::id::WebViewId;
+@@ -76,6 +76,7 @@ pub use media::{
+     GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
+ };
+ pub use net::image_cache::should_panic_hook_suppress_termination;
++pub use net::waiting_requests;
+ pub use net_traits::CookieSource;
+ // This API should probably not be exposed in this way. Instead there should be a fully
+ // fleshed out public domains API if we want to expose it.
+@@ -96,6 +97,9 @@ pub use servo_base::id::WebViewId;
  pub use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption, Opts, OutputOptions};
  pub use servo_config::prefs::{PrefValue, Preferences, UserAgentPlatform};
  pub use servo_config::{opts, pref, prefs};
@@ -56487,7 +57990,7 @@ index 71e2d2f133fb188350127ac907b8c1efda24eead..eb75dac498faa41401daa194120e4f1a
  pub use servo_geometry::{
      DeviceIndependentIntRect, DeviceIndependentPixel, convert_rect_to_css_pixel,
  };
-@@ -124,9 +127,9 @@ pub use crate::user_content_manager::UserContentManager;
+@@ -124,9 +128,9 @@ pub use crate::user_content_manager::UserContentManager;
  pub use crate::webview::{WebView, WebViewBuilder};
  pub use crate::webview_delegate::{
      AlertDialog, AllowOrDenyRequest, AuthenticationRequest, BluetoothDeviceSelectionRequest,
@@ -56810,7 +58313,7 @@ index bc59a2422df44946fdb70ab3a3d650b7534df020..097ffe5b0307652f42d05ef8928abc84
  
      test.webview
 diff --git a/components/servo/webview.rs b/components/servo/webview.rs
-index ac17939e88e2d58840379f4a2cdcd6383cd4c86a..66280c20a4176b7138ace9c8b1a2c14173a2c961 100644
+index ac17939e88e2d58840379f4a2cdcd6383cd4c86a..5dabafbccf522c3b3e9738f38c66b8d103930d86 100644
 --- a/components/servo/webview.rs
 +++ b/components/servo/webview.rs
 @@ -3,6 +3,7 @@
@@ -56890,7 +58393,23 @@ index ac17939e88e2d58840379f4a2cdcd6383cd4c86a..66280c20a4176b7138ace9c8b1a2c141
      pub(crate) fn set_status_text(self, new_value: Option<String>) {
          if self.inner().status_text == new_value {
              return;
-@@ -835,6 +864,15 @@ impl WebView {
+@@ -564,6 +593,15 @@ impl WebView {
+             .send(EmbedderToConstellationMessage::Reload(self.id()))
+     }
+ 
++    /// Give up on the navigation that is underway, such as one to a server that does not
++    /// answer, and stop loading the current page.
++    pub fn stop_loading(&self) {
++        self.servo()
++            .constellation_proxy()
++            .send(EmbedderToConstellationMessage::StopLoading(self.id()));
++        self.evaluate_javascript("window.stop()", |_| {});
++    }
++
+     /// Whether or not this [`WebView`] can go backward in its navigation history.
+     ///
+     /// This is `false` if the currently active page is the oldest entry in the
+@@ -835,6 +873,15 @@ impl WebView {
                      response_sent: false,
                  })
              },
@@ -56906,7 +58425,7 @@ index ac17939e88e2d58840379f4a2cdcd6383cd4c86a..66280c20a4176b7138ace9c8b1a2c141
              EmbedderControlRequest::InputMethod(input_method_request) => {
                  EmbedderControl::InputMethod(InputMethodControl {
                      id: control_id,
-@@ -885,6 +923,8 @@ impl WebView {
+@@ -885,6 +932,8 @@ impl WebView {
                  EmbedderControl::Tooltip(TooltipControl {
                      id: control_id,
                      text: tooltip_request.text,
@@ -57530,10 +59049,20 @@ index cd56fe4ee9f25e7d735718e6bfb325717969d1bf..e730f77e30a34dd179b34d9f3538cb11
      }
  }
 diff --git a/components/shared/constellation/lib.rs b/components/shared/constellation/lib.rs
-index ca8ca343ec01a4f2fa4d3301bad2dec4633c1b08..b557f75452540981f65bc9d9ccb71dbe2a93d3b3 100644
+index ca8ca343ec01a4f2fa4d3301bad2dec4633c1b08..a263ade4c1fbb10a7395b166c0ebcbfc1ae715d7 100644
 --- a/components/shared/constellation/lib.rs
 +++ b/components/shared/constellation/lib.rs
-@@ -127,6 +127,8 @@ pub enum EmbedderToConstellationMessage {
+@@ -70,6 +70,9 @@ pub enum EmbedderToConstellationMessage {
+     WebDriverCommand(WebDriverCommandMsg),
+     /// Reload a top-level browsing context.
+     Reload(WebViewId),
++    /// Give up on the navigation that a WebView has underway, if there is one, and keep
++    /// showing the current document.
++    StopLoading(WebViewId),
+     /// A log entry, with the top-level browsing context id and thread name
+     LogEntry(Option<ScriptEventLoopId>, Option<String>, LogEntry),
+     /// Create a new top level browsing context.
+@@ -127,6 +130,8 @@ pub enum EmbedderToConstellationMessage {
      /// Inform the `Constellation` that the embedder has changed the network
      /// online state.
      SetNetworkOnlineState(bool),
@@ -57601,6 +59130,53 @@ index 6f10278bf325f297d9b86c75276cf67a8c397210..52ad81d2425fd85e25d701b6c506439f
      FilePicker(Option<Vec<SelectedFile>>),
      ContextMenu(Option<ContextMenuAction>),
  }
+diff --git a/components/shared/embedder/input_events.rs b/components/shared/embedder/input_events.rs
+index 4d6611dc09c54211de23cbf39e5aa7a57f01df91..60ea9f9d40b5fc9d4d9a7062554b003ca8f40ee4 100644
+--- a/components/shared/embedder/input_events.rs
++++ b/components/shared/embedder/input_events.rs
+@@ -406,6 +406,23 @@ pub struct WheelDelta {
+ pub struct WheelEvent {
+     pub delta: WheelDelta,
+     pub point: WebViewPoint,
++    /// What has produced this event, which decides how the page moves.
++    pub source: WheelSource,
++}
++
++/// What has produced a [`WheelEvent`].
++#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
++pub enum WheelSource {
++    /// The page moves at once exactly as much as the event says.
++    #[default]
++    Exact,
++    /// A wheel with notches. The page moves smoothly to its new position.
++    Notch,
++    /// Fingers on a touchpad. The page follows them and, when they are lifted, it goes on for a
++    /// while.
++    Fingers,
++    /// The fingers have been lifted. The page does not receive this event.
++    FingersLifted,
+ }
+ 
+ impl WheelEvent {
+@@ -419,7 +436,17 @@ impl WheelEvent {
+         if modifiers.contains(Modifiers::SHIFT) && delta.x == 0. && delta.z == 0. {
+             std::mem::swap(&mut delta.x, &mut delta.y);
+         }
+-        WheelEvent { delta, point }
++        WheelEvent {
++            delta,
++            point,
++            source: WheelSource::Exact,
++        }
++    }
++
++    /// Set what has produced this event.
++    pub fn with_source(mut self, source: WheelSource) -> Self {
++        self.source = source;
++        self
+     }
+ }
+ 
 diff --git a/components/shared/embedder/lib.rs b/components/shared/embedder/lib.rs
 index 26ac5b9e618a711dbfeb849da4a2e008cc4bcc78..435d500f645e8ddbe54e1d68cdeefdb57e75236e 100644
 --- a/components/shared/embedder/lib.rs
@@ -58362,36 +59938,64 @@ index c244777f58b1091ffd65af140c25d909b060cb0c..fddafed2c66c710a1dfa2f48bc65f0a5
      }
  
 diff --git a/components/shared/paint/lib.rs b/components/shared/paint/lib.rs
-index 7f63ee4bffaef1b855b983233369036c640bfa89..505cfa101f95a02e312ff2b763f3ec5eaaba2273 100644
+index 7f63ee4bffaef1b855b983233369036c640bfa89..e119fabfe8837677795dba843933cf504baaa2c8 100644
 --- a/components/shared/paint/lib.rs
 +++ b/components/shared/paint/lib.rs
-@@ -146,6 +146,12 @@ pub enum PaintMessage {
+@@ -89,6 +89,9 @@ pub enum PaintMessage {
+     ChangeRunningAnimationsState(WebViewId, PipelineId, AnimationState),
+     /// Updates the frame tree for the given webview.
+     SetFrameTreeForWebView(WebViewId, SendableFrameTree),
++    /// The given pipeline may prevent the default action of the wheel events, so it is necessary to
++    /// wait for it before scrolling.
++    HasBlockingWheelListeners(WebViewId, PipelineId),
+     /// Set whether to use less resources by stopping animations.
+     SetThrottled(WebViewId, PipelineId, bool),
+     /// WebRender has produced a new frame. This message informs `Paint` that
+@@ -146,6 +149,13 @@ pub enum PaintMessage {
      GenerateImageKeysForPipeline(WebViewId, PipelineId),
      /// Perform a resource update operation.
      UpdateImages(PainterId, SmallVec<[ImageUpdate; 1]>),
-+    /// The same, and says when the next frame with these images was rendered.
++    /// The same for images that are already in the scene of a WebView, such as the frames of a
++    /// video. It paints them without waiting for the page, and says when that was done.
 +    UpdateImagesAndNotify(
-+        PainterId,
++        WebViewId,
 +        SmallVec<[ImageUpdate; 1]>,
 +        GenericCallback<()>,
 +    ),
      /// Pause all pipeline display list processing for the given pipeline until the
      /// following image updates have been received. This is used to ensure that canvas
      /// elements have had a chance to update their rendering and send the image update to
-@@ -432,6 +438,21 @@ impl CrossProcessPaintApi {
+@@ -311,6 +321,16 @@ impl CrossProcessPaintApi {
          }
      }
  
-+    /// Perform an image resource update operation, and know when it can be seen. Whoever updates
-+    /// an image all the time can wait for this, so that updates do not pile up.
++    /// Inform the renderer that a document has listeners that can prevent the scroll of the wheel.
++    pub fn has_blocking_wheel_listeners(&self, webview_id: WebViewId, pipeline_id: PipelineId) {
++        if let Err(error) = self.0.send(PaintMessage::HasBlockingWheelListeners(
++            webview_id,
++            pipeline_id,
++        )) {
++            warn!("Error telling about the wheel listeners: {error}");
++        }
++    }
++
+     /// Inform the renderer that the rendering epoch has advanced. This typically happens after
+     /// a new display list is sent and/or canvas and animated images are updated.
+     pub fn update_epoch(&self, webview_id: WebViewId, pipeline_id: PipelineId, epoch: Epoch) {
+@@ -432,6 +452,21 @@ impl CrossProcessPaintApi {
+         }
+     }
+ 
++    /// Perform an image resource update operation, paint the result, and know when it can be seen.
++    /// Whoever updates an image all the time can wait for this, so that updates do not pile up.
 +    pub fn update_images_and_notify(
 +        &self,
-+        painter_id: PainterId,
++        webview_id: WebViewId,
 +        updates: SmallVec<[ImageUpdate; 1]>,
 +        rendered: GenericCallback<()>,
 +    ) {
 +        if let Err(e) = self.0.send(PaintMessage::UpdateImagesAndNotify(
-+            painter_id, updates, rendered,
++            webview_id, updates, rendered,
 +        )) {
 +            warn!("error sending image updates: {}", e);
 +        }
@@ -58401,10 +60005,10 @@ index 7f63ee4bffaef1b855b983233369036c640bfa89..505cfa101f95a02e312ff2b763f3ec5e
          &self,
          painter_id: PainterId,
 diff --git a/components/shared/paint/rendering_context.rs b/components/shared/paint/rendering_context.rs
-index 26ab1866b8870f8d603713fe265c2baba106ad85..94e8dbaef0ed3f415ececf9870890e6bf8b63da8 100644
+index 26ab1866b8870f8d603713fe265c2baba106ad85..0dad85d82b424c79bc8104e81580503fd42567ad 100644
 --- a/components/shared/paint/rendering_context.rs
 +++ b/components/shared/paint/rendering_context.rs
-@@ -301,19 +301,26 @@ pub struct SoftwareRenderingContext {
+@@ -301,19 +301,29 @@ pub struct SoftwareRenderingContext {
  
  impl SoftwareRenderingContext {
      pub fn new(size: PhysicalSize<u32>) -> Result<Self, Error> {
@@ -58414,8 +60018,11 @@ index 26ab1866b8870f8d603713fe265c2baba106ad85..94e8dbaef0ed3f415ececf9870890e6b
 +
 +    /// Like [`Self::new`], but drawing with the graphics card. It can be used without any window,
 +    /// and the results are still obtained by reading the framebuffer.
-+    pub fn new_with_graphics_card(size: PhysicalSize<u32>) -> Result<Self, Error> {
-+        Self::new_with_optional_refresh_driver(size, None, true)
++    pub fn new_with_graphics_card(
++        size: PhysicalSize<u32>,
++        refresh_driver: Option<Rc<dyn RefreshDriver>>,
++    ) -> Result<Self, Error> {
++        Self::new_with_optional_refresh_driver(size, refresh_driver, true)
      }
  
      pub fn new_with_refresh_driver(
@@ -58433,7 +60040,7 @@ index 26ab1866b8870f8d603713fe265c2baba106ad85..94e8dbaef0ed3f415ececf9870890e6b
      ) -> Result<Self, Error> {
          if size.width == 0 || size.height == 0 {
              log::error!(
-@@ -323,7 +330,11 @@ impl SoftwareRenderingContext {
+@@ -323,7 +333,11 @@ impl SoftwareRenderingContext {
          }
  
          let connection = Connection::new()?;
@@ -58447,7 +60054,7 @@ index 26ab1866b8870f8d603713fe265c2baba106ad85..94e8dbaef0ed3f415ececf9870890e6b
              SurfmanRenderingContext::new(&connection, &adapter, refresh_driver)?;
  
 diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
-index d847c2b20a48181dda196f0cd52bd21b2d73f0c8..11d31a0de2b5543c810040bd364be97052bbebc9 100644
+index d847c2b20a48181dda196f0cd52bd21b2d73f0c8..571cb0ca173264ed5941865293f718df90b6dd31 100644
 --- a/components/shared/script/lib.rs
 +++ b/components/shared/script/lib.rs
 @@ -41,7 +41,7 @@ use servo_base::generic_channel::GenericCallback;
@@ -58486,6 +60093,15 @@ index d847c2b20a48181dda196f0cd52bd21b2d73f0c8..11d31a0de2b5543c810040bd364be970
      /// Span a new `Pipeline` in this `ScriptThread` and start fetching the contents
      /// according to the provided `LoadData`. This will ultimately create a `Window`
      /// and all associated data structures such as `Layout` in the `ScriptThread`.
+@@ -305,6 +296,8 @@ pub enum ScriptThreadMessage {
+     ReportCSSError(PipelineId, String, u32, u32, String),
+     /// Reload the given page.
+     Reload(PipelineId),
++    /// The embedder is navigating away from the given page: stop everything that it was loading.
++    AbortDocument(PipelineId),
+     /// Notifies the script thread about a new recorded paint metric.
+     PaintMetric(PipelineId, PaintMetricEvent),
+     /// Notifies the media session about a user requested media session action.
 diff --git a/components/shared/storage/Cargo.toml b/components/shared/storage/Cargo.toml
 index 0a5ccd10eee3c5a7761ea7ac285d48d797cc236f..bf9e23559dd6d4fab9a056c2f6a60467c0c0eb1a 100644
 --- a/components/shared/storage/Cargo.toml

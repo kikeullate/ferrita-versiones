@@ -3,11 +3,17 @@
 //!
 //! Va en un proceso aparte por dos motivos: necesita la biblioteca de C del sistema (lleva SpiderMonkey y GStreamer), y si
 //! una página lo tumba, la ventana sigue ahí y lo vuelve a arrancar.
+mod atasco;
 mod caida;
+mod cauce;
+mod directo;
+mod latido;
 mod bajar;
 mod linea;
 mod pantalla;
+use atasco::Atasco;
 use bajar::{Bajadas, Noticia};
+use directo::Directo;
 use linea::{partir, unir};
 use memmap2::MmapMut;
 use servo::{*, CSSPixel, DeviceIndependentPixel, DevicePixel};
@@ -38,7 +44,7 @@ impl Drop for Lienzo { fn drop(&mut self) { let _ = fs::remove_file(&self.ruta);
 struct Pestana { w: WebView, sucia: Cell<bool> }
 /// Algo que la página ha pedido y que espera la respuesta de la ventana.
 enum Pregunta { Lista(SelectElement), Color(ColorPicker), Fecha(DateTimePicker), Fichero(FilePicker), Dialogo(SimpleDialog), Menu(ContextMenu), Permiso(PermissionRequest), Clave(AuthenticationRequest), Salir(AllowOrDenyRequest), Pegar(StringRequest), Pantalla(DisplayMediaRequest) }
-struct Motor { servo: RefCell<Option<Servo>>, gl: Rc<dyn RenderingContext>, p: RefCell<BTreeMap<u64, Pestana>>, activa: Cell<u64>, lienzo: RefCell<Option<Lienzo>>, preguntas: RefCell<BTreeMap<u64, Pregunta>>, n: Cell<u64>, pista: Cell<Option<EmbedderControlId>>, carpeta: PathBuf, tam: Cell<(u32, u32, f32)>, tema: Cell<Option<Theme>>, bajadas: RefCell<Bajadas<DownloadId>>, claras: RefCell<Claras>, datos: PathBuf, yo: RefCell<std::rc::Weak<Motor>> }
+struct Motor { servo: RefCell<Option<Servo>>, gl: Rc<dyn RenderingContext>, p: RefCell<BTreeMap<u64, Pestana>>, activa: Cell<u64>, lienzo: RefCell<Option<Lienzo>>, preguntas: RefCell<BTreeMap<u64, Pregunta>>, n: Cell<u64>, pista: Cell<Option<EmbedderControlId>>, carpeta: PathBuf, tam: Cell<(u32, u32, f32)>, tema: Cell<Option<Theme>>, bajadas: RefCell<Bajadas<DownloadId>>, claras: RefCell<Claras>, datos: PathBuf, yo: RefCell<std::rc::Weak<Motor>>, /** El camino corto a la pantalla, si la ventana lo admite. */ directo: RefCell<Option<Directo>>, cauce: Option<i32>, atasco: std::sync::Arc<Atasco> }
 
 /// Las webs que la persona quiere ver en claro aunque el tema sea oscuro. Una por línea, en la carpeta del motor.
 struct Claras { ruta: PathBuf, l: BTreeSet<String> }
@@ -72,10 +78,12 @@ impl Motor {
         w.set_hidpi_scale_factor(Scale::new(e)); w.resize(PhysicalSize::new(a, b)); w.show(); w.set_focused(true);
         if let Some(p) = self.p.borrow().get(&id) { p.sucia.set(true) }
     }
+    fn ensuciar(&self) { if let Some(p) = self.p.borrow().get(&self.activa.get()) { p.sucia.set(true) } }
     /// Dibuja la pestaña que se está viendo, si ha cambiado y la ventana ya ha recogido alguno de los dos fotogramas.
     fn dibujar(&self) {
         let id = self.activa.get(); let Some(w) = self.p.borrow().get(&id).filter(|p| p.sucia.get()).map(|p| p.w.clone()) else { return };
-        let t = self.gl.size(); let mut l = self.lienzo.borrow_mut();
+        let t = self.gl.size(); let corto = self.dibujar_directo(id, &w, t.width, t.height); if corto.is_some() { return }
+        let mut l = self.lienzo.borrow_mut();
         if l.as_ref().is_none_or(|l| (l.w, l.h) != (t.width, t.height)) {
             let ruta = self.carpeta.join(format!("ferrita-web-{}-{}", std::process::id(), self.numero()));
             *l = match Lienzo::nuevo(ruta, t.width, t.height) { Ok(l) => Some(l), Err(e) => { eprintln!("motor-web: {e}"); return } };
@@ -90,6 +98,18 @@ impl Motor {
         gl.read_pixels_into_buffer(0, 0, l.w as i32, l.h as i32, 0x80E1 /* BGRA */, 0x1401 /* UNSIGNED_BYTE */, &mut l.mapa[k * n..(k + 1) * n]);
         self.gl.present(); l.ocupado[k] = true; di!("foto", id, k);
     }
+    /// Por el camino corto: la página se queda en la tarjeta gráfica. Si no se puede, no devuelve nada y se sigue por el de siempre.
+    fn dibujar_directo(&self, id: u64, w: &WebView, an: u32, al: u32) -> Option<()> {
+        let mut c = self.directo.borrow_mut(); let d = c.as_mut()?; let _ = self.gl.make_current();
+        match d.medir(an, al) {
+            Ok(None) => {} Ok(Some(p)) => { if !directo::mandar(self.cauce?, &p.fds) { eprintln!("motor-web: la ventana no recoge las hojas"); *c = None; return None } di(&p.linea.iter().map(String::as_str).collect::<Vec<_>>()); *self.lienzo.borrow_mut() = None }
+            Err(e) => { eprintln!("motor-web: las páginas se copian: {e}"); *c = None; return None }
+        }
+        let Some(k) = d.libre() else { return Some(()) };
+        if let Some(p) = self.p.borrow().get(&id) { p.sucia.set(false) }
+        w.paint(); self.gl.prepare_for_rendering(); let bien = d.estampar(k); self.gl.present();
+        if !bien { eprintln!("motor-web: las páginas se copian: la tarjeta no las duplica bien"); *c = None; self.ensuciar(); return None } di!("cuadro", id, d.vez, k); Some(())
+    }
     fn orden(&self, o: &[String]) -> bool {
         let t = |i: usize| o.get(i).map_or("", String::as_str); let n = |i: usize| t(i).parse::<f64>().unwrap_or(0.); let id = t(1).parse::<u64>().unwrap_or(0);
         let punto = |i: usize| WebViewPoint::from(Point2D::<f32, DevicePixel>::new(n(i) as f32, n(i + 1) as f32));
@@ -97,7 +117,7 @@ impl Motor {
             "abrir" => {
                 let u = Url::parse(t(2)).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
                 let w = { let s = self.servo.borrow(); WebViewBuilder::new(s.as_ref().unwrap(), self.gl.clone()).delegate(self.delegado()).clipboard_delegate(self.delegado()).hidpi_scale_factor(Scale::new(self.tam.get().2)).url(u.clone()).build() };
-                w.hide(); self.poner(id, w, Some(&u));
+                self.atasco.empieza(id, &u); w.hide(); self.poner(id, w, Some(&u));
             }
             "ver" => self.ver(id),
             "tam" => { let (w, h) = ((n(1) as u32).clamp(1, 16384), (n(2) as u32).clamp(1, 16384)); let e = (n(3) as f32).clamp(0.5, 8.); self.tam.set((w, h, e)); if let Some(p) = self.web(self.activa.get()) { p.set_hidpi_scale_factor(Scale::new(e)); p.resize(PhysicalSize::new(w, h)); if let Some(p) = self.p.borrow().get(&self.activa.get()) { p.sucia.set(true) } } else { self.gl.resize(PhysicalSize::new(w, h)) } }
@@ -105,7 +125,14 @@ impl Motor {
             "tema" => { let x = if t(1) == "claro" { Theme::Light } else { Theme::Dark }; self.tema.set(Some(x)); fondo(x); for p in self.p.borrow().values() { self.entonar(&p.w, p.w.url().as_ref()); } }
             "claridad" => if let Some(u) = self.web(id).and_then(|w| w.url()) { self.claras.borrow_mut().cambiar(&u); for (i, p) in self.p.borrow().iter() { let c = self.entonar(&p.w, p.w.url().as_ref()); di!("clara", i, si(c)) } }
             "visto" => if let Some(l) = &mut *self.lienzo.borrow_mut() && t(1) == l.ruta.to_string_lossy() && let Some(x) = l.ocupado.get_mut(n(2) as usize) { *x = false },
-            "cerrar" => { let p = self.p.borrow_mut().remove(&id); drop(p) }
+            "directo" if self.cauce.is_some() && self.directo.borrow().is_none() => {
+                let v: Vec<u64> = o[1..].iter().filter_map(|x| x.parse().ok()).collect(); let _ = self.gl.make_current();
+                match Directo::nuevo(self.gl.gleam_gl_api(), &v) { Ok(d) => { eprintln!("motor-web: las páginas van a la pantalla sin copiarse"); *self.directo.borrow_mut() = Some(d) } Err(e) => eprintln!("motor-web: las páginas se copian: {e}") } self.ensuciar()
+            }
+            "libre" => if let Some(d) = &mut *self.directo.borrow_mut() { d.soltar(id, n(2) as usize) },
+            "copia" => { *self.directo.borrow_mut() = None; self.ensuciar() }
+            "repinta" => self.ensuciar(),
+            "cerrar" => { self.atasco.acaba(id); let p = self.p.borrow_mut().remove(&id); drop(p) }
             "responde" => { let p = self.preguntas.borrow_mut().remove(&id); if let Some(p) = p { self.responder(p, &o[2..]) } }
             "nobajar" => { let i = self.bajadas.borrow_mut().quitar(id); if let (Some(i), Some(s)) = (i, &*self.servo.borrow()) { s.cancel_download(i) } }
             "borrar" => { if let Some(s) = &*self.servo.borrow() { let d = s.site_data_manager(); d.clear_cookies(None); d.clear_offline_data(); } let _ = fs::remove_file(self.datos.join("media-devices-secret")); }
@@ -113,17 +140,17 @@ impl Motor {
             // Solo para las pruebas: un fallo a propósito.
             "falla" if std::env::var_os("FERRITA_WEB_CONSOLA").is_some() => panic!("a propósito"),
             _ => if let Some(w) = self.web(id) { match t(0) {
-                "ir" => if let Ok(u) = Url::parse(t(2)) { self.entonar(&w, Some(&u)); w.load(u) },
+                "ir" => if let Ok(u) = Url::parse(t(2)) { self.entonar(&w, Some(&u)); self.atasco.empieza(id, &u); w.load(u) },
                 "atras" => { if w.can_go_back() { w.go_back(1); } } "adelante" => { if w.can_go_forward() { w.go_forward(1); } }
-                "recargar" => w.reload(), "ventana" => w.exit_fullscreen(),
-                "parar" => w.evaluate_javascript("window.stop()", |_| {}),
+                "recargar" => { if let Some(u) = w.url() { self.atasco.empieza(id, &u) } w.reload() } "ventana" => w.exit_fullscreen(),
+                "parar" => { self.atasco.acaba(id); w.stop_loading(); di!("carga", id, 3) }
                 "raton" => { w.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(punto(2)))); }
                 "fuera" => { w.notify_input_event(InputEvent::MouseLeftViewport(MouseLeftViewportEvent::default())); }
                 "boton" => {
                     let b = match t(3) { "1" => MouseButton::Primary, "2" => MouseButton::Secondary, "3" => MouseButton::Auxiliary, "4" => MouseButton::Back, "5" => MouseButton::Forward, _ => return true };
                     w.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(if t(2) == "1" { MouseButtonAction::Down } else { MouseButtonAction::Up }, b, punto(4))));
                 }
-                "rueda" => { w.notify_input_event(InputEvent::Wheel(WheelEvent::new(WheelDelta { x: n(2), y: n(3), z: 0., mode: WheelMode::DeltaPixel }, punto(4), modos(n(6) as u32)))); }
+                "rueda" => { w.notify_input_event(InputEvent::Wheel(WheelEvent::new(WheelDelta { x: n(2), y: n(3), z: 0., mode: WheelMode::DeltaPixel }, punto(4), modos(n(6) as u32)).with_source(match t(7) { "muesca" => WheelSource::Notch, "dedos" => WheelSource::Fingers, "fin" => WheelSource::FingersLifted, _ => WheelSource::Exact }))); }
                 "tecla" => {
                     // Al soltar Control, la página ya no debe creer que sigue pulsada, y al revés.
                     let mut q = modos(n(5) as u32); q.set(match t(3) { "Control" => Modifiers::CONTROL, "Shift" => Modifiers::SHIFT, "Alt" => Modifiers::ALT, "Meta" => Modifiers::META, _ => Modifiers::empty() }, t(2) == "1");
@@ -165,7 +192,7 @@ impl WebViewDelegate for Motor {
     fn notify_url_changed(&self, w: WebView, u: Url) { let id = self.cual(&w); di!("clara", id, si(self.entonar(&w, Some(&u)))); di!("url", id, u) }
     fn notify_page_title_changed(&self, w: WebView, t: Option<String>) { di!("titulo", self.cual(&w), t.unwrap_or_default()) }
     fn notify_status_text_changed(&self, w: WebView, t: Option<String>) { di!("estado", self.cual(&w), t.unwrap_or_default()) }
-    fn notify_load_status_changed(&self, w: WebView, s: LoadStatus) { di!("carga", self.cual(&w), match s { LoadStatus::Started => 0, LoadStatus::HeadParsed => 1, LoadStatus::Complete => 2, LoadStatus::Stopped => 3 }) }
+    fn notify_load_status_changed(&self, w: WebView, s: LoadStatus) { if !matches!(s, LoadStatus::Started) { self.atasco.acaba(self.cual(&w)) } di!("carga", self.cual(&w), match s { LoadStatus::Started => 0, LoadStatus::HeadParsed => 1, LoadStatus::Complete => 2, LoadStatus::Stopped => 3 }) }
     fn notify_cursor_changed(&self, w: WebView, c: Cursor) { di!("cursor", self.cual(&w), format!("{c:?}")) }
     fn notify_new_frame_ready(&self, w: WebView) { if let Some(p) = self.p.borrow().get(&self.cual(&w)) { p.sucia.set(true) } }
     fn notify_history_changed(&self, w: WebView, v: Vec<Url>, i: usize) { di!("historia", self.cual(&w), i, v.len()) }
@@ -276,17 +303,18 @@ fn main() {
     let carpeta = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or("/dev/shm".into());
     let bajadas = std::env::var_os("FERRITA_WEB_DESCARGAS").map(PathBuf::from).unwrap_or_else(|| casa.join("Descargas"));
     let (tx, rx) = channel(); let avisa = tx.clone();
-    let t2 = tx.clone(); std::thread::spawn(move || { for l in std::io::stdin().lock().lines() { let Ok(l) = l else { break }; if t2.send(Suceso::Orden(partir(&l))).is_err() { break } } let _ = t2.send(Suceso::Fin); });
+    let latido = latido::Latido::nuevo(); let l2 = latido.clone(); let ritmo: Rc<dyn RefreshDriver> = Rc::new(latido);
+    let t2 = tx.clone(); std::thread::spawn(move || { for l in std::io::stdin().lock().lines() { let Ok(l) = l else { break }; if l == "pulso" { l2.pulso(); continue } if t2.send(Suceso::Orden(partir(&l))).is_err() { break } } let _ = t2.send(Suceso::Fin); });
     let tam = PhysicalSize::new(1024, 700);
     // La tarjeta gráfica si se puede; si no, el procesador.
-    let gl: Rc<dyn RenderingContext> = match SoftwareRenderingContext::new_with_graphics_card(tam).or_else(|e| { eprintln!("motor-web: sin tarjeta gráfica ({e:?}), dibujo con el procesador"); SoftwareRenderingContext::new(tam) }) { Ok(g) => Rc::new(g), Err(e) => { di!("error", format!("{e:?}")); std::process::exit(1) } };
+    let gl: Rc<dyn RenderingContext> = match SoftwareRenderingContext::new_with_graphics_card(tam, Some(ritmo.clone())).or_else(|e| { eprintln!("motor-web: sin tarjeta gráfica ({e:?}), dibujo con el procesador"); SoftwareRenderingContext::new_with_refresh_driver(tam, ritmo) }) { Ok(g) => Rc::new(g), Err(e) => { di!("error", format!("{e:?}")); std::process::exit(1) } };
     let _ = gl.make_current(); eprintln!("motor-web: dibuja {}", gl.gleam_gl_api().get_string(0x1F01));
     let mut p = Preferences::default(); p.layout_scrollbars_enabled = true; p.layout_dark_pages_enabled = true; p.dom_serviceworker_enabled = true; p.dom_webrtc_enabled = true; p.shell_background_color_rgba = [18. / 255., 22. / 255., 26. / 255., 1.];
     for x in a.iter().filter_map(|x| x.strip_prefix("--pref=")) { let (k, v) = x.split_once('=').unwrap_or((x, "true")); p.set_value(k, PrefValue::from_booleanish_str(v)) }
     let claras = Claras::leer(datos.join("claras"));
     let opts = Opts { config_dir: Some(datos.clone()), certificate_path: std::env::var("FERRITA_WEB_CERTIFICADOS").ok(), ..Default::default() };
     let servo = ServoBuilder::default().opts(opts).preferences(p).event_loop_waker(Box::new(Despertador(tx))).build();
-    let m = Rc::new(Motor { servo: RefCell::new(Some(servo)), gl, p: Default::default(), activa: Cell::new(0), lienzo: Default::default(), preguntas: Default::default(), n: Cell::new(0), pista: Cell::new(None), carpeta, tam: Cell::new((1024, 700, 1.)), tema: Cell::new(None), bajadas: RefCell::new(Bajadas::nueva(bajadas)), claras: RefCell::new(claras), datos, yo: Default::default() });
+    let m = Rc::new(Motor { servo: RefCell::new(Some(servo)), gl, p: Default::default(), activa: Cell::new(0), lienzo: Default::default(), preguntas: Default::default(), n: Cell::new(0), pista: Cell::new(None), carpeta, tam: Cell::new((1024, 700, 1.)), tema: Cell::new(None), bajadas: RefCell::new(Bajadas::nueva(bajadas)), claras: RefCell::new(claras), datos, yo: Default::default(), directo: Default::default(), cauce: std::env::var("FERRITA_WEB_CAUCE").ok().and_then(|x| x.parse().ok()), atasco: Atasco::vigilar(casa.join(".cache/ferrita/web-atasco.txt")) });
     *m.yo.borrow_mut() = Rc::downgrade(&m); if let Some(s) = &*m.servo.borrow() { s.set_delegate(Rc::new(Oficina(Rc::downgrade(&m)))) } servo::set_screen_capturer(Box::new(compartir)); di!("listo", env!("CARGO_PKG_VERSION"));
     // Un fallo en esta parte se llevaba por delante todas las pestañas. Ahora se apunta y se sigue; si se repite, se cierra solo la página que se ve.
     // Sin los hilos de WebRender no se puede dibujar nada más: entonces lo mejor es empezar de nuevo cuanto antes, y la ventana repone las pestañas.
@@ -301,7 +329,7 @@ fn main() {
         true
     } } };
     'todo: loop {
-        let Ok(mut s) = rx.recv() else { break };
+        m.atasco.vuelta(false); let Ok(mut s) = rx.recv() else { break }; m.atasco.vuelta(true);
         // Se atiende todo lo que haya llegado antes de dar una vuelta al motor.
         loop { match s { Suceso::Orden(o) => if !salvo(&mut || m.orden(&o)) { break 'todo }, Suceso::Fin => break 'todo, Suceso::Despierta => {} } match rx.try_recv() { Ok(x) => s = x, Err(_) => break } }
         salvo(&mut || { if let Some(s) = &*m.servo.borrow() { s.spin_event_loop() } true });
