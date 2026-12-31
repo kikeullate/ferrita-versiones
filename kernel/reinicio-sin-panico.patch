@@ -1,0 +1,58 @@
+--- a/drivers/iommu/intel/iommu.c
++++ b/drivers/iommu/intel/iommu.c
+@@ -14,6 +14,7 @@
+ #define dev_fmt(fmt)    pr_fmt(fmt)
+ 
+ #include <linux/crash_dump.h>
++#include <linux/delay.h>
+ #include <linux/dma-direct.h>
+ #include <linux/dmi.h>
+ #include <linux/memory.h>
+@@ -2497,6 +2498,27 @@
+ 		iommu_disable_translation(iommu);
+ }
+ 
++/*
++ * The machine is about to be reset: if a wedged device (a GPU that did not
++ * stop) keeps the unit busy, go on instead of waiting 10 s and panicking.
++ */
++static void iommu_shutdown_reg(struct intel_iommu *iommu, int reg, int status,
++			       u32 val, u32 busy)
++{
++	int i;
++
++	if (reg == DMAR_PMEN_REG && !cap_plmr(iommu->cap) && !cap_phmr(iommu->cap))
++		return;
++
++	writel(val, iommu->reg + reg);
++	for (i = 0; i < 20000; i++) {
++		if (!(readl(iommu->reg + status) & busy))
++			return;
++		udelay(10);
++	}
++	pr_warn("%s: still busy, restarting anyway\n", iommu->name);
++}
++
+ void intel_iommu_shutdown(void)
+ {
+ 	struct dmar_drhd_unit *drhd;
+@@ -2513,10 +2535,17 @@
+ 		iommu = drhd->iommu;
+ 
+ 		/* Disable PMRs explicitly here. */
+-		iommu_disable_protect_mem_regions(iommu);
++		iommu_shutdown_reg(iommu, DMAR_PMEN_REG, DMAR_PMEN_REG,
++				   readl(iommu->reg + DMAR_PMEN_REG) & ~DMA_PMEN_EPM,
++				   DMA_PMEN_PRS);
+ 
+ 		/* Make sure the IOMMUs are switched off */
+-		iommu_disable_translation(iommu);
++		if (iommu_skip_te_disable && iommu->drhd->gfx_dedicated &&
++		    (cap_read_drain(iommu->cap) || cap_write_drain(iommu->cap)))
++			continue;
++		iommu->gcmd &= ~DMA_GCMD_TE;
++		iommu_shutdown_reg(iommu, DMAR_GCMD_REG, DMAR_GSTS_REG,
++				   iommu->gcmd, DMA_GSTS_TES);
+ 	}
+ }
+ 
