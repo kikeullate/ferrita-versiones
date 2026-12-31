@@ -1,11 +1,12 @@
-2a5d04430f2a87841492759fcae212ce91cc282504daad3638f2398c8dd2399196cb40be2720a86163ad50edb63e518e4055630d4d589ebc20422b4aa787ad0b
-version = 0.8.10
-serie = 1798676862
+4917b18977da08059ca9ca753f9991459c1f96ae46b8ed0713b6a6be88512745fd647b268aff884353529089ea266cc58dd94a4ca7e6810c3136bea6114dd209
+version = 0.8.11
+serie = 1798706767
 fecha = 2026-12-31
-lista = 08ef39e2e759584226e1a391c0cc3a6ad02c5e271f4ee17f734555a562a03555
-tam = 1198861448
-nota1 = Navegador para todas las webs, también YouTube, y webs en oscuro
-nota2 = Documentos, Hojas y PDF; correo y calendario; contraseñas
-nota3 = Seguridad: antivirus, cortafuegos y pendrives
-nota4 = Varios monitores, impresoras y tienda nueva
-nota5 = Encendido más rápido y sin parpadeos
+lista = 8e4a6a24932cb0a110494f6159a121c8182a81090c4e056b0d11c4ef7e5972d4
+tam = 1206265313
+nota1 = El volumen está en la barra, junto a la batería: arrástralo, usa la rueda o elige por dónde suena
+nota2 = El sonido sale solo por los altavoces o los auriculares, abierto y con tu último volumen
+nota3 = La barra enseña el nombre corto del programa y la versión de Ferrita, y hay seis escritorios
+nota4 = Navegador: los vídeos ya no se quedan esperando al sonido, videollamadas y calendario en las fechas
+nota5 = Navegador: elige qué sale al abrirlo, tus cuentas debajo del campo de acceso, y marcadores que se importan y se sincronizan con Chrome
+nota6 = Bloc de notas nuevo con Markdown, y las presentaciones de PowerPoint se ven a pantalla completa

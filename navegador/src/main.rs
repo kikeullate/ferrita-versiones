@@ -35,8 +35,8 @@ impl Drop for Lienzo { fn drop(&mut self) { let _ = fs::remove_file(&self.ruta);
 
 struct Pestana { w: WebView, sucia: Cell<bool> }
 /// Algo que la página ha pedido y que espera la respuesta de la ventana.
-enum Pregunta { Lista(SelectElement), Color(ColorPicker), Fichero(FilePicker), Dialogo(SimpleDialog), Menu(ContextMenu), Permiso(PermissionRequest), Clave(AuthenticationRequest), Salir(AllowOrDenyRequest), Pegar(StringRequest) }
-struct Motor { servo: RefCell<Option<Servo>>, gl: Rc<dyn RenderingContext>, p: RefCell<BTreeMap<u64, Pestana>>, activa: Cell<u64>, lienzo: RefCell<Option<Lienzo>>, preguntas: RefCell<BTreeMap<u64, Pregunta>>, n: Cell<u64>, pista: Cell<Option<EmbedderControlId>>, carpeta: PathBuf, tam: Cell<(u32, u32, f32)>, tema: Cell<Option<Theme>>, bajadas: RefCell<Bajadas<DownloadId>>, claras: RefCell<Claras>, yo: RefCell<std::rc::Weak<Motor>> }
+enum Pregunta { Lista(SelectElement), Color(ColorPicker), Fecha(DateTimePicker), Fichero(FilePicker), Dialogo(SimpleDialog), Menu(ContextMenu), Permiso(PermissionRequest), Clave(AuthenticationRequest), Salir(AllowOrDenyRequest), Pegar(StringRequest) }
+struct Motor { servo: RefCell<Option<Servo>>, gl: Rc<dyn RenderingContext>, p: RefCell<BTreeMap<u64, Pestana>>, activa: Cell<u64>, lienzo: RefCell<Option<Lienzo>>, preguntas: RefCell<BTreeMap<u64, Pregunta>>, n: Cell<u64>, pista: Cell<Option<EmbedderControlId>>, carpeta: PathBuf, tam: Cell<(u32, u32, f32)>, tema: Cell<Option<Theme>>, bajadas: RefCell<Bajadas<DownloadId>>, claras: RefCell<Claras>, datos: PathBuf, yo: RefCell<std::rc::Weak<Motor>> }
 
 /// Las webs que la persona quiere ver en claro aunque el tema sea oscuro. Una por línea, en la carpeta del motor.
 struct Claras { ruta: PathBuf, l: BTreeSet<String> }
@@ -106,7 +106,7 @@ impl Motor {
             "cerrar" => { let p = self.p.borrow_mut().remove(&id); drop(p) }
             "responde" => { let p = self.preguntas.borrow_mut().remove(&id); if let Some(p) = p { self.responder(p, &o[2..]) } }
             "nobajar" => { let i = self.bajadas.borrow_mut().quitar(id); if let (Some(i), Some(s)) = (i, &*self.servo.borrow()) { s.cancel_download(i) } }
-            "borrar" => { if let Some(s) = &*self.servo.borrow() { s.site_data_manager().clear_cookies(None); } }
+            "borrar" => { if let Some(s) = &*self.servo.borrow() { let d = s.site_data_manager(); d.clear_cookies(None); d.clear_offline_data(); } let _ = fs::remove_file(self.datos.join("media-devices-secret")); }
             "fin" => return false,
             _ => if let Some(w) = self.web(id) { match t(0) {
                 "ir" => if let Ok(u) = Url::parse(t(2)) { self.entonar(&w, Some(&u)); w.load(u) },
@@ -140,6 +140,7 @@ impl Motor {
         match p {
             Pregunta::Lista(mut s) => { if uno.is_some() { s.select(r.iter().filter_map(|x| x.parse().ok()).collect()) } s.submit() }
             Pregunta::Color(mut c) => { if let Some(v) = uno.and_then(|x| u32::from_str_radix(x, 16).ok()) { c.select(Some(RgbColor { red: (v >> 16) as u8, green: (v >> 8) as u8, blue: v as u8 })) } c.submit() }
+            Pregunta::Fecha(f) => if let Some(v) = uno { f.submit(v.into()) },
             Pregunta::Fichero(mut f) => if uno.is_some() { f.select(&r.iter().map(PathBuf::from).collect::<Vec<_>>()); f.submit() } else { f.dismiss() },
             Pregunta::Dialogo(d) => match (d, uno) { (SimpleDialog::Prompt(mut p), Some(t)) => { p.set_current_value(t); p.confirm() } (d, Some(_)) => d.confirm(), (d, None) => d.dismiss() },
             Pregunta::Menu(m) => match uno.and_then(accion) { Some(a) => m.select(a), None => m.dismiss() },
@@ -172,6 +173,7 @@ impl WebViewDelegate for Motor {
     fn notify_closed(&self, w: WebView) { let id = self.cual(&w); let p = self.p.borrow_mut().remove(&id); drop(p); di!("cerrada", id) }
     fn notify_crashed(&self, w: WebView, r: String, _: Option<String>) { di!("caida", self.cual(&w), r) }
     fn notify_fullscreen_state_changed(&self, w: WebView, c: bool) { di!("completa", self.cual(&w), si(c)) }
+    fn notify_media_capture_changed(&self, w: WebView, micro: bool, camara: bool) { di!("capta", self.cual(&w), si(micro), si(camara)) }
     fn notify_media_session_event(&self, w: WebView, e: MediaSessionEvent) {
         let id = self.cual(&w); match e { MediaSessionEvent::SetMetadata(m) => di!("medio", id, "datos", m.title, m.artist), MediaSessionEvent::PlaybackStateChange(s) => di!("medio", id, "estado", si(matches!(s, MediaSessionPlaybackState::Playing))), _ => {} }
     }
@@ -199,6 +201,10 @@ impl WebViewDelegate for Motor {
                 let n = self.preguntar(Pregunta::Lista(s)).to_string(); let mut l = vec!["lista", &id, &n]; l.extend(b.iter().map(String::as_str)); l.push(si(varios)); l.extend(v.iter().map(String::as_str)); di(&l)
             }
             EmbedderControl::ColorPicker(c) => { let b = caja(c.position()); let v = c.current_color().map_or("000000".into(), |c| format!("{:02x}{:02x}{:02x}", c.red, c.green, c.blue)); let n = self.preguntar(Pregunta::Color(c)); di!("color", id, n, b[0], b[1], b[2], b[3], v) }
+            EmbedderControl::DateTimePicker(f) => {
+                let b = caja(f.position()); let r = f.request().clone(); let q = match r.kind { DateTimeKind::Date => "dia", DateTimeKind::DateTime => "momento", DateTimeKind::Month => "mes", DateTimeKind::Time => "hora", DateTimeKind::Week => "semana" };
+                let n = self.preguntar(Pregunta::Fecha(f)); di!("fecha", id, n, b[0], b[1], b[2], b[3], q, r.value, r.min, r.max, si(r.with_seconds))
+            }
             EmbedderControl::FilePicker(f) => { let (v, d) = (f.allow_select_multiple(), f.select_directory()); let p = f.filter_patterns().iter().map(|p| p.0.clone()).collect::<Vec<_>>().join(","); let n = self.preguntar(Pregunta::Fichero(f)); di!("fichero", id, n, si(v), si(d), p) }
             EmbedderControl::SimpleDialog(d) => { let (q, m, v) = match &d { SimpleDialog::Alert(d) => ("aviso", d.message(), ""), SimpleDialog::Confirm(d) => ("confirmar", d.message(), ""), SimpleDialog::Prompt(d) => ("pedir", d.message(), d.current_value()) }; let (m, v) = (m.to_string(), v.to_string()); let n = self.preguntar(Pregunta::Dialogo(d)); di!("dialogo", id, n, q, m, v) }
             EmbedderControl::ContextMenu(m) => {
@@ -212,7 +218,7 @@ impl WebViewDelegate for Motor {
     }
     fn hide_embedder_control(&self, w: WebView, c: EmbedderControlId) {
         if self.pista.get() == Some(c) { self.pista.set(None); di!("pista", self.cual(&w)); return }
-        let n = self.preguntas.borrow().iter().find(|(_, p)| match p { Pregunta::Lista(x) => x.id() == c, Pregunta::Color(x) => x.id() == c, Pregunta::Fichero(x) => x.id() == c, Pregunta::Menu(x) => x.id() == c, _ => false }).map(|(n, _)| *n);
+        let n = self.preguntas.borrow().iter().find(|(_, p)| match p { Pregunta::Lista(x) => x.id() == c, Pregunta::Color(x) => x.id() == c, Pregunta::Fecha(x) => x.id() == c, Pregunta::Fichero(x) => x.id() == c, Pregunta::Menu(x) => x.id() == c, _ => false }).map(|(n, _)| *n);
         if let Some(n) = n { let p = self.preguntas.borrow_mut().remove(&n); drop(p); di!("olvida", self.cual(&w), n) }
     }
 }
@@ -260,12 +266,12 @@ fn main() {
     // La tarjeta gráfica si se puede; si no, el procesador.
     let gl: Rc<dyn RenderingContext> = match SoftwareRenderingContext::new_with_graphics_card(tam).or_else(|e| { eprintln!("motor-web: sin tarjeta gráfica ({e:?}), dibujo con el procesador"); SoftwareRenderingContext::new(tam) }) { Ok(g) => Rc::new(g), Err(e) => { di!("error", format!("{e:?}")); std::process::exit(1) } };
     let _ = gl.make_current(); eprintln!("motor-web: dibuja {}", gl.gleam_gl_api().get_string(0x1F01));
-    let mut p = Preferences::default(); p.layout_scrollbars_enabled = true; p.layout_dark_pages_enabled = true; p.shell_background_color_rgba = [18. / 255., 22. / 255., 26. / 255., 1.];
+    let mut p = Preferences::default(); p.layout_scrollbars_enabled = true; p.layout_dark_pages_enabled = true; p.dom_serviceworker_enabled = true; p.dom_webrtc_enabled = true; p.shell_background_color_rgba = [18. / 255., 22. / 255., 26. / 255., 1.];
     for x in a.iter().filter_map(|x| x.strip_prefix("--pref=")) { let (k, v) = x.split_once('=').unwrap_or((x, "true")); p.set_value(k, PrefValue::from_booleanish_str(v)) }
     let claras = Claras::leer(datos.join("claras"));
-    let opts = Opts { config_dir: Some(datos), certificate_path: std::env::var("FERRITA_WEB_CERTIFICADOS").ok(), ..Default::default() };
+    let opts = Opts { config_dir: Some(datos.clone()), certificate_path: std::env::var("FERRITA_WEB_CERTIFICADOS").ok(), ..Default::default() };
     let servo = ServoBuilder::default().opts(opts).preferences(p).event_loop_waker(Box::new(Despertador(tx))).build();
-    let m = Rc::new(Motor { servo: RefCell::new(Some(servo)), gl, p: Default::default(), activa: Cell::new(0), lienzo: Default::default(), preguntas: Default::default(), n: Cell::new(0), pista: Cell::new(None), carpeta, tam: Cell::new((1024, 700, 1.)), tema: Cell::new(None), bajadas: RefCell::new(Bajadas::nueva(bajadas)), claras: RefCell::new(claras), yo: Default::default() });
+    let m = Rc::new(Motor { servo: RefCell::new(Some(servo)), gl, p: Default::default(), activa: Cell::new(0), lienzo: Default::default(), preguntas: Default::default(), n: Cell::new(0), pista: Cell::new(None), carpeta, tam: Cell::new((1024, 700, 1.)), tema: Cell::new(None), bajadas: RefCell::new(Bajadas::nueva(bajadas)), claras: RefCell::new(claras), datos, yo: Default::default() });
     *m.yo.borrow_mut() = Rc::downgrade(&m); if let Some(s) = &*m.servo.borrow() { s.set_delegate(Rc::new(Oficina(Rc::downgrade(&m)))) } di!("listo", env!("CARGO_PKG_VERSION"));
     'todo: loop {
         let Ok(mut s) = rx.recv() else { break };
