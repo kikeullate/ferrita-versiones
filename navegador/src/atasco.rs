@@ -1,28 +1,48 @@
 //! Páginas que se quedan pensando. Si una lleva un rato sin que llegue nada, se apunta cómo está todo el motor, para saber
 //! después qué pasó sin que nadie tenga que teclear nada. No se guardan direcciones: solo el nombre del servidor.
-use std::{collections::BTreeMap, fmt::Write, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use std::{collections::{BTreeMap, VecDeque}, fmt::Write, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 const PACIENCIA: Duration = Duration::from_secs(20);
-struct Pagina { sitio: String, desde: Instant, dicho: bool }
-pub struct Atasco { p: Mutex<BTreeMap<u64, Pagina>>, /** Cuándo dio la última vuelta el hilo principal, en milisegundos. */ vuelta: AtomicU64, inicio: Instant, ocupado: AtomicU64 }
+/// `cabeza`: lo que tardó en llegar el principio de la página.
+struct Pagina { sitio: String, desde: Instant, cabeza: Option<Duration>, dicho: bool }
+/// Lo que se cuenta aunque no se atasque nada: con qué se dibuja y lo que han tardado las últimas páginas.
+#[derive(Default)] struct Marcha { notas: BTreeMap<&'static str, String>, cargas: VecDeque<String>, nuevo: bool }
+pub struct Atasco { m: Mutex<Marcha>, p: Mutex<BTreeMap<u64, Pagina>>, /** Cuándo dio la última vuelta el hilo principal, en milisegundos. */ vuelta: AtomicU64, inicio: Instant, ocupado: AtomicU64 }
 impl Atasco {
     pub fn vigilar(ruta: PathBuf) -> Arc<Self> {
-        let a = Arc::new(Self { p: Default::default(), vuelta: AtomicU64::new(0), inicio: Instant::now(), ocupado: AtomicU64::new(0) }); let x = Arc::downgrade(&a);
+        let a = Arc::new(Self { m: Default::default(), p: Default::default(), vuelta: AtomicU64::new(0), inicio: Instant::now(), ocupado: AtomicU64::new(0) }); let x = Arc::downgrade(&a);
         let _ = std::thread::Builder::new().name("atasco".into()).spawn(move || { let mut fijo = false; loop {
-            std::thread::sleep(Duration::from_secs(4)); let Some(a) = x.upgrade() else { return };
+            std::thread::sleep(Duration::from_secs(4)); let Some(a) = x.upgrade() else { return }; a.contar(&ruta.with_file_name("web-marcha.txt"));
             // Mientras trabaja en una vuelta; si solo espera a que haya algo que hacer, no está parado.
             let parado = a.inicio.elapsed().as_millis() as u64 - a.vuelta.load(Relaxed); let quieto = a.ocupado.load(Relaxed) == 1 && parado > 8000;
-            let v: Vec<(String, Duration)> = a.p.lock().unwrap().values_mut().filter(|p| !p.dicho && p.desde.elapsed() > PACIENCIA).map(|p| { p.dicho = true; (p.sitio.clone(), p.desde.elapsed()) }).collect();
+            let v: Vec<(String, Duration, bool)> = a.p.lock().unwrap().values_mut().filter(|p| !p.dicho && p.desde.elapsed() > PACIENCIA).map(|p| { p.dicho = true; (p.sitio.clone(), p.desde.elapsed(), p.cabeza.is_some()) }).collect();
             if v.is_empty() && (!quieto || fijo) { fijo = quieto; continue } fijo = quieto;
             let mut t = String::new(); let _ = writeln!(t, "hora: {}", SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()));
-            for (s, d) in &v { let _ = writeln!(t, "página sin respuesta: {s}, {} s", d.as_secs()); } let _ = writeln!(t, "hilo principal: {} desde hace {parado} ms", if a.ocupado.load(Relaxed) == 1 { "trabajando" } else { "esperando" });
+            for (s, d, c) in &v { let _ = writeln!(t, "{}: {s}, {} s", if *c { "página a medias" } else { "página sin respuesta" }, d.as_secs()); } red(&mut t); let _ = writeln!(t, "hilo principal: {} desde hace {parado} ms", if a.ocupado.load(Relaxed) == 1 { "trabajando" } else { "esperando" });
             for (h, e, d) in servo::waiting_requests(Duration::from_secs(5)).into_iter().take(60) { let _ = writeln!(t, "petición: {h}, espera a: {e}, {} s", d.as_secs()); }
             estado(&mut t); eprintln!("motor-web: hay algo atascado; lo apunto en {}", ruta.display()); for l in t.lines().take_while(|l| !l.starts_with("hilo ")) { eprintln!("motor-web: {l}") } if let Some(d) = ruta.parent() { let _ = fs::create_dir_all(d); } let _ = fs::write(&ruta, t);
         } }); a
     }
-    pub fn empieza(&self, id: u64, u: &url::Url) { if matches!(u.scheme(), "http" | "https") { self.p.lock().unwrap().insert(id, Pagina { sitio: u.host_str().unwrap_or("").into(), desde: Instant::now(), dicho: false }); } }
-    pub fn acaba(&self, id: u64) { self.p.lock().unwrap().remove(&id); }
+    pub fn empieza(&self, id: u64, u: &url::Url) { if matches!(u.scheme(), "http" | "https") { self.p.lock().unwrap().insert(id, Pagina { sitio: u.host_str().unwrap_or("").into(), desde: Instant::now(), cabeza: None, dicho: false }); } }
+    /// Ya ha llegado el principio de la página.
+    pub fn llega(&self, id: u64) { if let Some(p) = self.p.lock().unwrap().get_mut(&id) { p.cabeza.get_or_insert(p.desde.elapsed()); } }
+    pub fn acaba(&self, id: u64, entera: bool) {
+        let Some(p) = self.p.lock().unwrap().remove(&id) else { return }; let s = |d: Duration| format!("{:.1} s", d.as_secs_f32()); let mut m = self.m.lock().unwrap();
+        if m.cargas.len() >= 30 { m.cargas.pop_front(); } // Sin decir qué web es: este apunte se guarda aunque todo vaya bien.
+        m.cargas.push_back(format!("{}: empieza {}, {} {}", if p.sitio.ends_with("youtube.com") { "YouTube" } else { "otra" }, p.cabeza.map_or("nunca".into(), s), if entera { "entera" } else { "la dejan" }, s(p.desde.elapsed()))); m.nuevo = true
+    }
+    pub fn nota(&self, que: &'static str, v: String) { eprintln!("motor-web: {que}: {v}"); let mut m = self.m.lock().unwrap(); m.notas.insert(que, v); m.nuevo = true }
+    fn contar(&self, f: &Path) {
+        let mut m = self.m.lock().unwrap(); if !std::mem::take(&mut m.nuevo) { return } let mut t = String::new();
+        for (k, v) in &m.notas { let _ = writeln!(t, "{k}: {v}"); } red(&mut t); for c in &m.cargas { let _ = writeln!(t, "página: {c}"); }
+        drop(m); if let Some(d) = f.parent() { let _ = fs::create_dir_all(d); } let _ = fs::write(f, t);
+    }
     pub fn vuelta(&self, trabaja: bool) { self.vuelta.store(self.inicio.elapsed().as_millis() as u64, Relaxed); self.ocupado.store(trabaja as u64, Relaxed) }
+}
+/// Cómo se ha portado la red desde que se abrió el navegador.
+fn red(t: &mut String) {
+    let r = servo::network_summary(); for (n, [v, l, m, p]) in [("nombres", r.lookups), ("conexiones", r.connections)] { let _ = writeln!(t, "red, {n}: {v}, de más de un segundo {l}, fallidas {m}, la peor {p} ms"); }
+    let _ = writeln!(t, "red, preguntas repetidas por no tener respuesta: {}; respuestas cortadas que se han seguido: {}", r.repeated, r.resumed);
 }
 fn lee(r: impl AsRef<Path>) -> String { fs::read_to_string(r).unwrap_or_default().trim().to_string() }
 /// Los hilos, con lo que esperan, y las conexiones, por puerto y estado.

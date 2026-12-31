@@ -1,19 +1,17 @@
-30f3f61b5cbc88502de3878b790c758a21daf0d6974994a259286422ef862c8ca9b3df623a6c6d0afa74df8e14851edf60d506bfc7abe6d983c4f9e48cb6d30d
-version = 0.8.15
-serie = 1798741096
+f61a20dfc697455c5d556a3d6886acacc62a2119f8fa684ce4ab509f44d9d7d7fdd1d9e8b42dc01a2e2b024effde5ea0dab14ccc2b3ac9aa752c83b9c008420f
+version = 0.8.16
+serie = 1798748296
 fecha = 2026-12-31
-lista = 43b5213742ad8c820d8fc621516d75c91518ff939effa5d01f6d0c7d4477833a
-tam = 1234509769
-nota1 = Las ventanas ya no se bloquean al mantener pulsado un botón del ratón
-nota2 = Menú de encendido más fino, con sitio para diez sistemas, siempre en el mismo orden y con el disco de cada uno
-nota3 = Quita del menú de encendido el sistema que no quieras ver: al instalar, o en Ajustes, Arranque
-nota4 = Reiniciar ya no acaba en una caída si la tarjeta gráfica no se apaga, y el encendido no espera al chip de sensores
-nota5 = Ajustes se desplaza hasta el final, e Informes de pruebas está también en el menú
-nota6 = Omarchy y CachyOS se abren directamente desde el menú de encendido, sin pasar por el suyo
-nota7 = Cine, Música y Juegos, con el aspecto de terminal del sistema
-nota8 = Fotos: las que no dicen su fecha ya no salen el día en que se copiaron, y la fecha y el lugar se corrigen a mano
-nota9 = Entrar en otro sistema justo después de actualizar ya no hace volver a la versión anterior
-nota10 = Al sacar una ventana con Super y el ratón, se queda debajo del puntero
-nota11 = Música no gasta procesador cuando no suena nada
-nota12 = El monitor del sistema dice si falta reiniciar para que la tarjeta gráfica funcione
-nota13 = El navegador vuelve a probar la tarjeta gráfica con cada versión
+lista = 847fe15191c5afb016fc7ea048621017a04c904e30932de4157cd62858fb8f23
+tam = 1235060315
+nota1 = Red por cable: si la tarjeta no ve el cable o el router no contesta, Ferrita la reinicia sola hasta que conecta
+nota2 = Ya no se queda sin red al cabo de un rato, y las claves del wifi se guardan
+nota3 = Ajustes se conecta con la clave guardada, sin pedirla otra vez
+nota4 = Cada conexión dice qué es: adaptador de cable, adaptador de cable de 10G o adaptador wifi
+nota5 = Prueba de velocidad de cada conexión, en Ajustes, Red
+nota6 = Sonido por el monitor: se oye por HDMI y DisplayPort, y Ferrita elige sola la salida que tiene algo conectado
+nota7 = Los auriculares de clavija se notan al enchufarlos
+nota8 = Menú de encendido nítido, con la resolución de tu monitor
+nota9 = El navegador carga antes las páginas cuando la conexión es mala
+nota10 = Los enlaces de la página de inicio del navegador se cambian a tu gusto
+nota11 = Firefox y otros programas usan la letra que toca, en vez de una de máquina de escribir

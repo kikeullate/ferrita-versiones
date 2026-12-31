@@ -103,12 +103,12 @@ impl Motor {
         let mut c = self.directo.borrow_mut(); let d = c.as_mut()?; let _ = self.gl.make_current();
         match d.medir(an, al) {
             Ok(None) => {} Ok(Some(p)) => { if !directo::mandar(self.cauce?, &p.fds) { eprintln!("motor-web: la ventana no recoge las hojas"); *c = None; return None } di(&p.linea.iter().map(String::as_str).collect::<Vec<_>>()); *self.lienzo.borrow_mut() = None }
-            Err(e) => { eprintln!("motor-web: las páginas se copian: {e}"); *c = None; return None }
+            Err(e) => { self.atasco.nota("páginas", format!("se copian: {e}")); *c = None; return None }
         }
         let Some(k) = d.libre() else { return Some(()) };
         if let Some(p) = self.p.borrow().get(&id) { p.sucia.set(false) }
         w.paint(); self.gl.prepare_for_rendering(); let bien = d.estampar(k); self.gl.present();
-        if !bien { eprintln!("motor-web: las páginas se copian: la tarjeta no las duplica bien"); *c = None; self.ensuciar(); return None } di!("cuadro", id, d.vez, k); Some(())
+        if !bien { self.atasco.nota("páginas", "se copian: la tarjeta no las duplica bien".into()); *c = None; self.ensuciar(); return None } di!("cuadro", id, d.vez, k); Some(())
     }
     fn orden(&self, o: &[String]) -> bool {
         let t = |i: usize| o.get(i).map_or("", String::as_str); let n = |i: usize| t(i).parse::<f64>().unwrap_or(0.); let id = t(1).parse::<u64>().unwrap_or(0);
@@ -127,12 +127,12 @@ impl Motor {
             "visto" => if let Some(l) = &mut *self.lienzo.borrow_mut() && t(1) == l.ruta.to_string_lossy() && let Some(x) = l.ocupado.get_mut(n(2) as usize) { *x = false },
             "directo" if self.cauce.is_some() && self.directo.borrow().is_none() => {
                 let v: Vec<u64> = o[1..].iter().filter_map(|x| x.parse().ok()).collect(); let _ = self.gl.make_current();
-                match Directo::nuevo(self.gl.gleam_gl_api(), &v) { Ok(d) => { eprintln!("motor-web: las páginas van a la pantalla sin copiarse"); *self.directo.borrow_mut() = Some(d) } Err(e) => eprintln!("motor-web: las páginas se copian: {e}") } self.ensuciar()
+                match Directo::nuevo(self.gl.gleam_gl_api(), &v) { Ok(d) => { self.atasco.nota("páginas", format!("a la pantalla sin copiarse ({})", d.como())); *self.directo.borrow_mut() = Some(d) } Err(e) => self.atasco.nota("páginas", format!("se copian: {e}")) } self.ensuciar()
             }
             "libre" => if let Some(d) = &mut *self.directo.borrow_mut() { d.soltar(id, n(2) as usize) },
-            "copia" => { *self.directo.borrow_mut() = None; self.ensuciar() }
+            "copia" => { self.atasco.nota("páginas", "se copian: el escritorio no admite las imágenes de esta tarjeta".into()); *self.directo.borrow_mut() = None; self.ensuciar() }
             "repinta" => self.ensuciar(),
-            "cerrar" => { self.atasco.acaba(id); let p = self.p.borrow_mut().remove(&id); drop(p) }
+            "cerrar" => { self.atasco.acaba(id, false); let p = self.p.borrow_mut().remove(&id); drop(p) }
             "responde" => { let p = self.preguntas.borrow_mut().remove(&id); if let Some(p) = p { self.responder(p, &o[2..]) } }
             "nobajar" => { let i = self.bajadas.borrow_mut().quitar(id); if let (Some(i), Some(s)) = (i, &*self.servo.borrow()) { s.cancel_download(i) } }
             "borrar" => { if let Some(s) = &*self.servo.borrow() { let d = s.site_data_manager(); d.clear_cookies(None); d.clear_offline_data(); } let _ = fs::remove_file(self.datos.join("media-devices-secret")); }
@@ -143,7 +143,7 @@ impl Motor {
                 "ir" => if let Ok(u) = Url::parse(t(2)) { self.entonar(&w, Some(&u)); self.atasco.empieza(id, &u); w.load(u) },
                 "atras" => { if w.can_go_back() { w.go_back(1); } } "adelante" => { if w.can_go_forward() { w.go_forward(1); } }
                 "recargar" => { if let Some(u) = w.url() { self.atasco.empieza(id, &u) } w.reload() } "ventana" => w.exit_fullscreen(),
-                "parar" => { self.atasco.acaba(id); w.stop_loading(); di!("carga", id, 3) }
+                "parar" => { self.atasco.acaba(id, false); w.stop_loading(); di!("carga", id, 3) }
                 "raton" => { w.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(punto(2)))); }
                 "fuera" => { w.notify_input_event(InputEvent::MouseLeftViewport(MouseLeftViewportEvent::default())); }
                 "boton" => {
@@ -192,7 +192,7 @@ impl WebViewDelegate for Motor {
     fn notify_url_changed(&self, w: WebView, u: Url) { let id = self.cual(&w); di!("clara", id, si(self.entonar(&w, Some(&u)))); di!("url", id, u) }
     fn notify_page_title_changed(&self, w: WebView, t: Option<String>) { di!("titulo", self.cual(&w), t.unwrap_or_default()) }
     fn notify_status_text_changed(&self, w: WebView, t: Option<String>) { di!("estado", self.cual(&w), t.unwrap_or_default()) }
-    fn notify_load_status_changed(&self, w: WebView, s: LoadStatus) { if !matches!(s, LoadStatus::Started) { self.atasco.acaba(self.cual(&w)) } di!("carga", self.cual(&w), match s { LoadStatus::Started => 0, LoadStatus::HeadParsed => 1, LoadStatus::Complete => 2, LoadStatus::Stopped => 3 }) }
+    fn notify_load_status_changed(&self, w: WebView, s: LoadStatus) { match s { LoadStatus::Started => {} LoadStatus::HeadParsed => self.atasco.llega(self.cual(&w)), LoadStatus::Complete => { let n = self.cual(&w); self.atasco.llega(n); self.atasco.acaba(n, true) } LoadStatus::Stopped => self.atasco.acaba(self.cual(&w), false) } di!("carga", self.cual(&w), match s { LoadStatus::Started => 0, LoadStatus::HeadParsed => 1, LoadStatus::Complete => 2, LoadStatus::Stopped => 3 }) }
     fn notify_cursor_changed(&self, w: WebView, c: Cursor) { di!("cursor", self.cual(&w), format!("{c:?}")) }
     fn notify_new_frame_ready(&self, w: WebView) { if let Some(p) = self.p.borrow().get(&self.cual(&w)) { p.sucia.set(true) } }
     fn notify_history_changed(&self, w: WebView, v: Vec<Url>, i: usize) { di!("historia", self.cual(&w), i, v.len()) }
@@ -308,13 +308,14 @@ fn main() {
     let tam = PhysicalSize::new(1024, 700);
     // La tarjeta gráfica si se puede; si no, el procesador.
     let gl: Rc<dyn RenderingContext> = match SoftwareRenderingContext::new_with_graphics_card(tam, Some(ritmo.clone())).or_else(|e| { eprintln!("motor-web: sin tarjeta gráfica ({e:?}), dibujo con el procesador"); SoftwareRenderingContext::new_with_refresh_driver(tam, ritmo) }) { Ok(g) => Rc::new(g), Err(e) => { di!("error", format!("{e:?}")); std::process::exit(1) } };
-    let _ = gl.make_current(); eprintln!("motor-web: dibuja {}", gl.gleam_gl_api().get_string(0x1F01));
+    let _ = gl.make_current(); let dibuja = gl.gleam_gl_api().get_string(0x1F01);
     let mut p = Preferences::default(); p.layout_scrollbars_enabled = true; p.layout_dark_pages_enabled = true; p.dom_serviceworker_enabled = true; p.dom_webrtc_enabled = true; p.shell_background_color_rgba = [18. / 255., 22. / 255., 26. / 255., 1.];
     for x in a.iter().filter_map(|x| x.strip_prefix("--pref=")) { let (k, v) = x.split_once('=').unwrap_or((x, "true")); p.set_value(k, PrefValue::from_booleanish_str(v)) }
     let claras = Claras::leer(datos.join("claras"));
     let opts = Opts { config_dir: Some(datos.clone()), certificate_path: std::env::var("FERRITA_WEB_CERTIFICADOS").ok(), ..Default::default() };
     let servo = ServoBuilder::default().opts(opts).preferences(p).event_loop_waker(Box::new(Despertador(tx))).build();
     let m = Rc::new(Motor { servo: RefCell::new(Some(servo)), gl, p: Default::default(), activa: Cell::new(0), lienzo: Default::default(), preguntas: Default::default(), n: Cell::new(0), pista: Cell::new(None), carpeta, tam: Cell::new((1024, 700, 1.)), tema: Cell::new(None), bajadas: RefCell::new(Bajadas::nueva(bajadas)), claras: RefCell::new(claras), datos, yo: Default::default(), directo: Default::default(), cauce: std::env::var("FERRITA_WEB_CAUCE").ok().and_then(|x| x.parse().ok()), atasco: Atasco::vigilar(casa.join(".cache/ferrita/web-atasco.txt")) });
+    m.atasco.nota("dibuja", dibuja);
     *m.yo.borrow_mut() = Rc::downgrade(&m); if let Some(s) = &*m.servo.borrow() { s.set_delegate(Rc::new(Oficina(Rc::downgrade(&m)))) } servo::set_screen_capturer(Box::new(compartir)); di!("listo", env!("CARGO_PKG_VERSION"));
     // Un fallo en esta parte se llevaba por delante todas las pestañas. Ahora se apunta y se sigue; si se repite, se cierra solo la página que se ve.
     // Sin los hilos de WebRender no se puede dibujar nada más: entonces lo mejor es empezar de nuevo cuanto antes, y la ventana repone las pestañas.

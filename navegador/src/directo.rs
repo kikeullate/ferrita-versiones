@@ -56,6 +56,8 @@ impl Directo {
         let sabe: Vec<u64> = v.iter().zip(&x).take(n as usize).filter(|(m, x)| **x == 0 && sabe.contains(m)).map(|(m, _)| *m).collect(); if sabe.is_empty() { return Err("el motor y el escritorio no comparten ningún modo".into()) }
         Ok(Self { gl, e, g, sabe, h: vec![], vez: 0, w: 0, alto: 0, vista: false })
     }
+    /// La tarjeta que dibuja, y si comparte con el escritorio algún modo propio de la marca: si no, casi seguro que son dos tarjetas distintas.
+    pub fn como(&self) -> String { format!("{}, {} modos en común, {}", self.e.nodo.to_string_lossy(), self.sabe.len(), if self.sabe.iter().any(|m| m >> 56 != 0) { "la misma tarjeta que el escritorio" } else { "quizá otra tarjeta que la del escritorio" }) }
     /// Deja unas hojas de ese tamaño. Si son nuevas, devuelve lo que hay que mandar.
     pub fn medir(&mut self, w: u32, h: u32) -> Result<Option<Parte>, String> {
         if (self.w, self.alto) == (w, h) && !self.h.is_empty() { return Ok(None) }
