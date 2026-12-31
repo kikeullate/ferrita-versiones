@@ -4282,6 +4282,7 @@ version = "0.9.0"
 dependencies = [
  "dpi",
  "euclid",
+ "libc",
  "memmap2",
  "rustls",
  "servo",
@@ -7590,6 +7591,7 @@ dependencies = [
  "sea-query",
  "sea-query-rusqlite",
  "serde",
+ "serde_json",
  "servo-base",
  "servo-config",
  "servo-embedder-traits",

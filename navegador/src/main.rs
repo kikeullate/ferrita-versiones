@@ -3,13 +3,15 @@
 //!
 //! Va en un proceso aparte por dos motivos: necesita la biblioteca de C del sistema (lleva SpiderMonkey y GStreamer), y si
 //! una página lo tumba, la ventana sigue ahí y lo vuelve a arrancar.
+mod caida;
 mod bajar;
 mod linea;
+mod pantalla;
 use bajar::{Bajadas, Noticia};
 use linea::{partir, unir};
 use memmap2::MmapMut;
 use servo::{*, CSSPixel, DeviceIndependentPixel, DevicePixel};
-use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}, fs, io::{BufRead, Write}, path::PathBuf, rc::Rc, str::FromStr, sync::mpsc::{channel, Sender}, time::Duration};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}, fs, io::{BufRead, Write}, panic::{catch_unwind, AssertUnwindSafe}, path::PathBuf, rc::Rc, str::FromStr, sync::mpsc::{channel, Sender}, time::{Duration, Instant}};
 use dpi::PhysicalSize;
 use euclid::{Point2D, Scale};
 use url::Url;
@@ -35,7 +37,7 @@ impl Drop for Lienzo { fn drop(&mut self) { let _ = fs::remove_file(&self.ruta);
 
 struct Pestana { w: WebView, sucia: Cell<bool> }
 /// Algo que la página ha pedido y que espera la respuesta de la ventana.
-enum Pregunta { Lista(SelectElement), Color(ColorPicker), Fecha(DateTimePicker), Fichero(FilePicker), Dialogo(SimpleDialog), Menu(ContextMenu), Permiso(PermissionRequest), Clave(AuthenticationRequest), Salir(AllowOrDenyRequest), Pegar(StringRequest) }
+enum Pregunta { Lista(SelectElement), Color(ColorPicker), Fecha(DateTimePicker), Fichero(FilePicker), Dialogo(SimpleDialog), Menu(ContextMenu), Permiso(PermissionRequest), Clave(AuthenticationRequest), Salir(AllowOrDenyRequest), Pegar(StringRequest), Pantalla(DisplayMediaRequest) }
 struct Motor { servo: RefCell<Option<Servo>>, gl: Rc<dyn RenderingContext>, p: RefCell<BTreeMap<u64, Pestana>>, activa: Cell<u64>, lienzo: RefCell<Option<Lienzo>>, preguntas: RefCell<BTreeMap<u64, Pregunta>>, n: Cell<u64>, pista: Cell<Option<EmbedderControlId>>, carpeta: PathBuf, tam: Cell<(u32, u32, f32)>, tema: Cell<Option<Theme>>, bajadas: RefCell<Bajadas<DownloadId>>, claras: RefCell<Claras>, datos: PathBuf, yo: RefCell<std::rc::Weak<Motor>> }
 
 /// Las webs que la persona quiere ver en claro aunque el tema sea oscuro. Una por línea, en la carpeta del motor.
@@ -108,6 +110,8 @@ impl Motor {
             "nobajar" => { let i = self.bajadas.borrow_mut().quitar(id); if let (Some(i), Some(s)) = (i, &*self.servo.borrow()) { s.cancel_download(i) } }
             "borrar" => { if let Some(s) = &*self.servo.borrow() { let d = s.site_data_manager(); d.clear_cookies(None); d.clear_offline_data(); } let _ = fs::remove_file(self.datos.join("media-devices-secret")); }
             "fin" => return false,
+            // Solo para las pruebas: un fallo a propósito.
+            "falla" if std::env::var_os("FERRITA_WEB_CONSOLA").is_some() => panic!("a propósito"),
             _ => if let Some(w) = self.web(id) { match t(0) {
                 "ir" => if let Ok(u) = Url::parse(t(2)) { self.entonar(&w, Some(&u)); w.load(u) },
                 "atras" => { if w.can_go_back() { w.go_back(1); } } "adelante" => { if w.can_go_forward() { w.go_forward(1); } }
@@ -147,6 +151,7 @@ impl Motor {
             Pregunta::Permiso(p) => if uno == Some("1") { p.allow() } else { p.deny() },
             Pregunta::Salir(p) => if uno == Some("1") { p.allow() } else { p.deny() },
             Pregunta::Clave(a) => if let [u, c] = r { a.authenticate(u.clone(), c.clone()) },
+            Pregunta::Pantalla(p) => if let [q, w, h] = r { let v = q.starts_with("ventana"); p.share(DisplaySource { id: q.clone(), label: if v { "Ventana" } else { "Pantalla" }.into(), surface: if v { DisplaySurface::Window } else { DisplaySurface::Monitor }, width: w.parse().unwrap_or(1), height: h.parse().unwrap_or(1) }) },
             Pregunta::Pegar(p) => match uno { Some(t) => p.success(t.into()), None => p.failure("no hay texto".into()) },
         }
     }
@@ -187,6 +192,7 @@ impl WebViewDelegate for Motor {
         w.hide(); self.poner(id, w, None); di!("nueva", id, self.cual(&padre))
     }
     fn request_permission(&self, w: WebView, p: PermissionRequest) { let (id, q) = (self.cual(&w), format!("{:?}", p.feature())); let n = self.preguntar(Pregunta::Permiso(p)); di!("permiso", id, n, q) }
+    fn request_display_media(&self, w: WebView, p: DisplayMediaRequest) { let id = self.cual(&w); let v = p.preferred() == Some(DisplaySurface::Window); let n = self.preguntar(Pregunta::Pantalla(p)); di!("pantalla", id, n, si(v)) }
     fn request_authentication(&self, w: WebView, a: AuthenticationRequest) { let (id, u, x) = (self.cual(&w), a.url().to_string(), a.for_proxy()); let n = self.preguntar(Pregunta::Clave(a)); di!("clave", id, n, u, si(x)) }
     fn show_notification(&self, w: WebView, n: Notification) { di!("aviso", self.cual(&w), n.title, n.body) }
     fn show_console_message(&self, _: WebView, _: ConsoleLogLevel, m: String) { if std::env::var_os("FERRITA_WEB_CONSOLA").is_some() { eprintln!("consola: {m}") } }
@@ -247,6 +253,14 @@ impl ClipboardDelegate for Motor {
     fn set_text(&self, _: WebView, t: String) { di!("copiar", t) }
 }
 
+/// Al dejar de compartir la pantalla, se cierra la conversación con el escritorio y su hilo termina.
+struct Corta(std::os::unix::net::UnixStream);
+impl Drop for Corta { fn drop(&mut self) { let _ = self.0.shutdown(std::net::Shutdown::Both); } }
+fn compartir(que: &str, mut da: servo::ScreenFrameSink) -> Result<Box<dyn std::any::Any + Send>, String> {
+    let mut p = pantalla::Pantalla::abrir(&format!("compartir {que}")).map_err(|e| e.to_string())?; let c = Corta(p.llave().map_err(|e| e.to_string())?);
+    std::thread::Builder::new().name("pantalla".into()).spawn(move || { while let Some(t) = p.proxima() { let f = ScreenFrame { width: t.0, height: t.1, data: p.px(t).to_vec() }; p.otra(); if !da(Some(f)) { return } } da(None); }).map_err(|e| e.to_string())?; Ok(Box::new(c))
+}
+
 /// Lo que se ve antes de que haya página, del color del tema: en oscuro, nada de fogonazos blancos.
 fn fondo(t: Theme) {
     let mut p = servo::prefs::get().clone(); p.shell_background_color_rgba = if t == Theme::Light { [1., 1., 1., 1.] } else { [18. / 255., 22. / 255., 26. / 255., 1.] };
@@ -254,13 +268,14 @@ fn fondo(t: Theme) {
 }
 
 fn main() {
+    caida::vigilar();
     let a: Vec<String> = std::env::args().collect(); let casa = PathBuf::from(std::env::var("HOME").unwrap_or("/".into()));
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let datos = casa.join(".local/share/ferrita/web"); let _ = fs::create_dir_all(&datos);
     // La memoria compartida: la carpeta del usuario en la RAM, que nadie más puede leer.
     let carpeta = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or("/dev/shm".into());
     let bajadas = std::env::var_os("FERRITA_WEB_DESCARGAS").map(PathBuf::from).unwrap_or_else(|| casa.join("Descargas"));
-    let (tx, rx) = channel();
+    let (tx, rx) = channel(); let avisa = tx.clone();
     let t2 = tx.clone(); std::thread::spawn(move || { for l in std::io::stdin().lock().lines() { let Ok(l) = l else { break }; if t2.send(Suceso::Orden(partir(&l))).is_err() { break } } let _ = t2.send(Suceso::Fin); });
     let tam = PhysicalSize::new(1024, 700);
     // La tarjeta gráfica si se puede; si no, el procesador.
@@ -272,16 +287,28 @@ fn main() {
     let opts = Opts { config_dir: Some(datos.clone()), certificate_path: std::env::var("FERRITA_WEB_CERTIFICADOS").ok(), ..Default::default() };
     let servo = ServoBuilder::default().opts(opts).preferences(p).event_loop_waker(Box::new(Despertador(tx))).build();
     let m = Rc::new(Motor { servo: RefCell::new(Some(servo)), gl, p: Default::default(), activa: Cell::new(0), lienzo: Default::default(), preguntas: Default::default(), n: Cell::new(0), pista: Cell::new(None), carpeta, tam: Cell::new((1024, 700, 1.)), tema: Cell::new(None), bajadas: RefCell::new(Bajadas::nueva(bajadas)), claras: RefCell::new(claras), datos, yo: Default::default() });
-    *m.yo.borrow_mut() = Rc::downgrade(&m); if let Some(s) = &*m.servo.borrow() { s.set_delegate(Rc::new(Oficina(Rc::downgrade(&m)))) } di!("listo", env!("CARGO_PKG_VERSION"));
+    *m.yo.borrow_mut() = Rc::downgrade(&m); if let Some(s) = &*m.servo.borrow() { s.set_delegate(Rc::new(Oficina(Rc::downgrade(&m)))) } servo::set_screen_capturer(Box::new(compartir)); di!("listo", env!("CARGO_PKG_VERSION"));
+    // Un fallo en esta parte se llevaba por delante todas las pestañas. Ahora se apunta y se sigue; si se repite, se cierra solo la página que se ve.
+    // Sin los hilos de WebRender no se puede dibujar nada más: entonces lo mejor es empezar de nuevo cuanto antes, y la ventana repone las pestañas.
+    let antes = std::panic::take_hook(); std::panic::set_hook(Box::new(move |i| { antes(i); if std::thread::current().name().is_some_and(|n| n.starts_with("WR")) { eprintln!("motor-web: se ha roto el dibujo, vuelvo a empezar"); std::thread::sleep(Duration::from_millis(1200)); unsafe { libc::_exit(70) } } }));
+    let mut fallos: Vec<Instant> = vec![]; let mut quitadas = 0;
+    let mut salvo = |f: &mut dyn FnMut() -> bool| -> bool { match catch_unwind(AssertUnwindSafe(f)) { Ok(x) => x, Err(_) => {
+        fallos.retain(|t| t.elapsed() < Duration::from_secs(10)); fallos.push(Instant::now()); eprintln!("motor-web: FALLO en el hilo principal, sigo ({} en 10 s)", fallos.len()); let _ = avisa.send(Suceso::Despierta);
+        if fallos.len() > 12 {
+            fallos.clear(); quitadas += 1; let id = m.activa.get(); if quitadas > 5 || id == 0 { eprintln!("motor-web: demasiados fallos seguidos"); unsafe { libc::_exit(70) } }
+            di!("caida", id, "se ha estropeado al dibujarla"); let _ = catch_unwind(AssertUnwindSafe(|| { let p = m.p.borrow_mut().remove(&id); drop(p) }));
+        }
+        true
+    } } };
     'todo: loop {
         let Ok(mut s) = rx.recv() else { break };
         // Se atiende todo lo que haya llegado antes de dar una vuelta al motor.
-        loop { match s { Suceso::Orden(o) => if !m.orden(&o) { break 'todo }, Suceso::Fin => break 'todo, Suceso::Despierta => {} } match rx.try_recv() { Ok(x) => s = x, Err(_) => break } }
-        if let Some(s) = &*m.servo.borrow() { s.spin_event_loop() }
-        m.dibujar();
+        loop { match s { Suceso::Orden(o) => if !salvo(&mut || m.orden(&o)) { break 'todo }, Suceso::Fin => break 'todo, Suceso::Despierta => {} } match rx.try_recv() { Ok(x) => s = x, Err(_) => break } }
+        salvo(&mut || { if let Some(s) = &*m.servo.borrow() { s.spin_event_loop() } true });
+        salvo(&mut || { m.dibujar(); true });
     }
     // Cierre ordenado: así se guardan las cookies y los datos de las webs.
     m.p.borrow_mut().clear(); m.preguntas.borrow_mut().clear(); m.lienzo.borrow_mut().take(); m.bajadas.borrow_mut().quitar_todas();
-    let s = m.servo.borrow_mut().take(); drop(s); std::thread::sleep(Duration::from_millis(50)); std::process::exit(0)
+    let s = m.servo.borrow_mut().take(); drop(s); std::thread::sleep(Duration::from_millis(50)); unsafe { libc::_exit(0) }
 }
 #[allow(unused)] type Medidas = (CSSPixel, DeviceIndependentPixel);
