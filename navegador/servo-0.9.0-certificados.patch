@@ -1,0 +1,582 @@
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+index 63094fe27..3bcd0b31b 100644
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -3655,6 +3655,19 @@ where
+             ..
+         } = load_info.info;
+ 
++        // The pages of the Spanish administration call the signing program through a hidden
++        // iframe. The embedder takes care of it, and its answer does not matter: there is
++        // no navigation waiting for it, and in the iframe there is nothing to see.
++        if load_info.load_data.url.scheme() == "afirma" {
++            self.constellation_to_embedder_proxy.send(
++                ConstellationToEmbedderMsg::AllowNavigationRequest(
++                    webview_id,
++                    new_pipeline_id,
++                    load_info.load_data.url.clone(),
++                ),
++            );
++        }
++
+         // If no url is specified, reload.
+         let old_pipeline = load_info
+             .old_pipeline_id
+diff --git a/components/net/connector.rs b/components/net/connector.rs
+index d13b910a3..cb46c7102 100644
+--- a/components/net/connector.rs
++++ b/components/net/connector.rs
+@@ -36,6 +36,7 @@ use tower::Service;
+ 
+ use crate::async_runtime::spawn_task;
+ use crate::hosts::replace_host;
++use crate::sello::{Configurations, is_local_signer};
+ 
+ pub const BUF_SIZE: usize = 32768;
+ 
+@@ -104,19 +105,8 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
+ 
+ #[derive(Clone)]
+ pub struct InstrumentedConnector<T> {
+-    inner: HyperRustlsHttpsConnector<T>,
+-}
+-
+-impl<T> InstrumentedConnector<T> {
+-    fn new(inner: HyperRustlsHttpsConnector<T>) -> Self {
+-        Self { inner }
+-    }
+-}
+-
+-impl<T> From<HyperRustlsHttpsConnector<T>> for InstrumentedConnector<T> {
+-    fn from(inner: HyperRustlsHttpsConnector<T>) -> Self {
+-        Self::new(inner)
+-    }
++    inner: T,
++    configurations: Configurations,
+ }
+ 
+ pub struct InstrumentedStream<T> {
+@@ -274,7 +264,7 @@ where
+ 
+ impl<T> Service<Destination> for InstrumentedConnector<T>
+ where
+-    T: Service<Destination>,
++    T: Service<Destination> + Clone + Send + 'static,
+     T::Response: Connection + hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
+     T::Future: Send + 'static,
+     T::Error: Into<BoxError>,
+@@ -290,9 +280,32 @@ where
+     }
+ 
+     fn call(&mut self, dst: Destination) -> Self::Future {
+-        let future = self.inner.call(dst);
++        let (inner, configurations) = (self.inner.clone(), self.configurations.clone());
+         Box::pin(async move {
+-            let stream = future.await.map_err(|error| -> BoxError { error })?;
++            // The second time is to use the certificate that the person has just chosen,
++            // and the third one for keys that need an older version of TLS.
++            for _ in 0..2 {
++                let attempt = configurations.attempt(&dst);
++                let result =
++                    HyperRustlsHttpsConnector::from((inner.clone(), attempt.config.clone()))
++                        .call(dst.clone())
++                        .await;
++                if attempt.again() {
++                    continue;
++                }
++                return match result {
++                    Ok(stream) => Ok(InstrumentedStream::from_maybe_https_stream(stream)),
++                    Err(error) => {
++                        attempt.failed();
++                        Err(error)
++                    },
++                };
++            }
++            let attempt = configurations.attempt(&dst);
++            let stream = HyperRustlsHttpsConnector::from((inner, attempt.config.clone()))
++                .call(dst)
++                .await
++                .inspect_err(|_| attempt.failed())?;
+             Ok(InstrumentedStream::from_maybe_https_stream(stream))
+         })
+     }
+@@ -369,6 +382,15 @@ pub fn create_tls_config(
+     ignore_certificate_errors: bool,
+     override_manager: CertificateErrorOverrideManager,
+ ) -> TlsConfig {
++    create_tls_configs(ca_certificates, ignore_certificate_errors, override_manager).0
++}
++
++/// The usual configuration, and another one limited to TLS 1.2 that shares its verifier.
++fn create_tls_configs(
++    ca_certificates: CACertificates<'static>,
++    ignore_certificate_errors: bool,
++    override_manager: CertificateErrorOverrideManager,
++) -> (TlsConfig, TlsConfig) {
+     let verifier = CertificateVerificationOverrideVerifier::new(
+         ca_certificates,
+         ignore_certificate_errors,
+@@ -376,10 +398,17 @@ pub fn create_tls_config(
+     );
+     // TODO: After <https://github.com/rustls/rustls-platform-verifier/pull/204> is merged,
+     // `dangerous` can be removed.
+-    rustls::ClientConfig::builder()
+-        .dangerous()
+-        .with_custom_certificate_verifier(Arc::new(verifier))
+-        .with_no_client_auth()
++    let verifier = Arc::new(verifier);
++    (
++        rustls::ClientConfig::builder()
++            .dangerous()
++            .with_custom_certificate_verifier(verifier.clone())
++            .with_no_client_auth(),
++        rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
++            .dangerous()
++            .with_custom_certificate_verifier(verifier)
++            .with_no_client_auth(),
++    )
+ }
+ 
+ #[derive(Clone)]
+@@ -562,6 +591,10 @@ impl rustls::client::danger::ServerCertVerifier for CertificateVerificationOverr
+             Err(error) => error,
+         };
+ 
++        if is_local_signer(end_entity, server_name) {
++            return Ok(rustls::client::danger::ServerCertVerified::assertion());
++        }
++
+         if self.ignore_certificate_errors {
+             warn!("Ignoring certficate error: {error:?}");
+             return Ok(rustls::client::danger::ServerCertVerified::assertion());
+@@ -667,13 +700,20 @@ impl Service<Destination> for ProxyConnector {
+ 
+ pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
+ 
+-pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+-    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+-        .with_tls_config(tls_config)
+-        .https_or_http()
+-        .enable_http1()
+-        .enable_http2()
+-        .wrap_connector(ProxyConnector::new());
++pub fn create_http_client(
++    ca_certificates: CACertificates<'static>,
++    ignore_certificate_errors: bool,
++    override_manager: CertificateErrorOverrideManager,
++) -> ServoClient {
++    let (mut normal, mut tls12) =
++        create_tls_configs(ca_certificates, ignore_certificate_errors, override_manager);
++    for config in [&mut normal, &mut tls12] {
++        config.alpn_protocols = vec![ALPN_H2.into(), "http/1.1".into()];
++    }
++    let connector = InstrumentedConnector {
++        inner: ProxyConnector::new(),
++        configurations: Configurations::new(normal, tls12),
++    };
+ 
+     Client::builder(TokioExecutor {})
+         .http1_title_case_headers(true)
+@@ -688,5 +728,5 @@ pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+         // limit controls the maximum idle connections per host, which we still don't want to grow
+         // without bound.
+         .pool_max_idle_per_host(6)
+-        .build(InstrumentedConnector::from(connector))
++        .build(connector)
+ }
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+index c5ca178e8..142b62d5b 100644
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -22,6 +22,7 @@ pub mod local_directory_listing;
+ pub mod protocols;
+ pub mod request_interceptor;
+ pub mod resource_thread;
++mod sello;
+ pub mod subresource_integrity;
+ #[cfg(feature = "test-util")]
+ pub mod test_util;
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+index f08be2be5..cd79f8c60 100644
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -49,7 +49,7 @@ use tokio::sync::Mutex as TokioMutex;
+ 
+ use crate::async_runtime::{init_async_runtime, spawn_task};
+ use crate::connector::{
+-    CACertificates, CertificateErrorOverrideManager, create_http_client, create_tls_config,
++    CACertificates, CertificateErrorOverrideManager, create_http_client,
+ };
+ use crate::cookie::ServoCookie;
+ use crate::cookie_storage::CookieStorage;
+@@ -218,11 +218,11 @@ fn create_http_states(
+         cors_cache: RwLock::new(CorsCache::default()),
+         history_states: RwLock::new(FxHashMap::default()),
+         http_cache: HttpCache::new(HttpCacheAssignment::Public),
+-        client: create_http_client(create_tls_config(
++        client: create_http_client(
+             ca_certificates.clone(),
+             ignore_certificate_errors,
+             override_manager.clone(),
+-        )),
++        ),
+         override_manager,
+         embedder_proxy: embedder_proxy.clone(),
+     };
+@@ -235,11 +235,11 @@ fn create_http_states(
+         cors_cache: RwLock::new(CorsCache::default()),
+         history_states: RwLock::new(FxHashMap::default()),
+         http_cache: HttpCache::new(HttpCacheAssignment::Private),
+-        client: create_http_client(create_tls_config(
++        client: create_http_client(
+             ca_certificates,
+             ignore_certificate_errors,
+             override_manager.clone(),
+-        )),
++        ),
+         override_manager,
+         embedder_proxy,
+     };
+diff --git a/components/net/sello.rs b/components/net/sello.rs
+new file mode 100644
+index 000000000..9239fdac0
+--- /dev/null
++++ b/components/net/sello.rs
+@@ -0,0 +1,310 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Client certificates, asked to an external helper.
++//!
++//! The helper owns the keys and talks to the person. It is a long lived process
++//! that reads one request per line in its standard input and answers with one line:
++//!
++//!  - `elegir\t<host>\t<issuer names>` → `cert\t<id>\t<chain>\t<schemes>` or `nada`
++//!  - `firma\t<id>\t<scheme>\t<message>` → `ok\t<signature>` or `error\t<text>`
++//!  - `olvida\t<host>` → `ok\t`
++//!
++//! Binary data goes in base64 and lists are separated with commas.
++
++use std::collections::HashMap;
++use std::io::{BufRead, BufReader, Write};
++use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, LazyLock};
++use std::time::{Duration, Instant};
++
++use base64::Engine;
++use base64::engine::general_purpose::STANDARD;
++use log::{debug, warn};
++use parking_lot::Mutex;
++use rustls::client::ResolvesClientCert;
++use rustls::sign::{CertifiedKey, Signer, SigningKey};
++use rustls::{ClientConfig, SignatureAlgorithm, SignatureScheme};
++use rustls_pki_types::{CertificateDer, IpAddr, ServerName};
++
++/// Servers do not wait forever for the certificate. If the person needed longer than
++/// this to answer, a new connection is made with the answer already known.
++const PATIENCE: Duration = Duration::from_secs(4);
++
++struct Helper {
++    child: Child,
++    input: ChildStdin,
++    output: BufReader<ChildStdout>,
++}
++
++impl Helper {
++    fn start() -> Option<Self> {
++        let program = std::env::var_os("FERRITA_SELLO")?;
++        let mut child = Command::new(program)
++            .arg("agente")
++            .stdin(Stdio::piped())
++            .stdout(Stdio::piped())
++            .spawn()
++            .inspect_err(|error| warn!("Could not start the certificate helper: {error}"))
++            .ok()?;
++        Some(Self {
++            input: child.stdin.take()?,
++            output: BufReader::new(child.stdout.take()?),
++            child,
++        })
++    }
++
++    fn ask(&mut self, request: &str) -> std::io::Result<String> {
++        writeln!(self.input, "{request}")?;
++        self.input.flush()?;
++        let mut line = String::new();
++        if self.output.read_line(&mut line)? == 0 {
++            return Err(std::io::ErrorKind::UnexpectedEof.into());
++        }
++        line.truncate(line.trim_end_matches(['\r', '\n']).len());
++        Ok(line)
++    }
++}
++
++static HELPER: LazyLock<Mutex<Option<Helper>>> = LazyLock::new(Default::default);
++
++/// Ask the helper, starting it if it is not running. This blocks, perhaps for minutes,
++/// so the runtime has to be told.
++fn ask(request: &str) -> Option<String> {
++    tokio::task::block_in_place(|| {
++        let mut helper = HELPER.lock();
++        if helper.is_none() {
++            *helper = Helper::start();
++        }
++        match helper.as_mut()?.ask(request) {
++            Ok(answer) => Some(answer),
++            Err(error) => {
++                warn!("The certificate helper has gone away: {error}");
++                if let Some(mut helper) = helper.take() {
++                    let _ = helper.child.kill();
++                    let _ = helper.child.wait();
++                }
++                None
++            },
++        }
++    })
++}
++
++#[derive(Clone, Debug)]
++struct RemoteKey {
++    id: String,
++    schemes: Vec<SignatureScheme>,
++}
++
++impl SigningKey for RemoteKey {
++    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
++        let scheme = *self.schemes.iter().find(|scheme| offered.contains(scheme))?;
++        Some(Box::new(RemoteSigner {
++            id: self.id.clone(),
++            scheme,
++        }))
++    }
++
++    fn algorithm(&self) -> SignatureAlgorithm {
++        match self.schemes.first() {
++            Some(
++                SignatureScheme::ECDSA_NISTP256_SHA256 |
++                SignatureScheme::ECDSA_NISTP384_SHA384 |
++                SignatureScheme::ECDSA_NISTP521_SHA512,
++            ) => SignatureAlgorithm::ECDSA,
++            _ => SignatureAlgorithm::RSA,
++        }
++    }
++}
++
++#[derive(Debug)]
++struct RemoteSigner {
++    id: String,
++    scheme: SignatureScheme,
++}
++
++impl Signer for RemoteSigner {
++    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
++        let answer = ask(&format!(
++            "firma\t{}\t{:04x}\t{}",
++            self.id,
++            u16::from(self.scheme),
++            STANDARD.encode(message)
++        ));
++        answer
++            .as_deref()
++            .and_then(|answer| answer.strip_prefix("ok\t"))
++            .and_then(|signature| STANDARD.decode(signature).ok())
++            .ok_or_else(|| {
++                rustls::Error::General(format!("client certificate: {}", answer.unwrap_or_default()))
++            })
++    }
++
++    fn scheme(&self) -> SignatureScheme {
++        self.scheme
++    }
++}
++
++/// What is known about a host, and the configuration for its connections. Sharing the
++/// configuration is needed for TLS session resumption.
++#[derive(Debug)]
++struct Host {
++    name: String,
++    /// A certificate has been sent in the last connection.
++    sent: AtomicBool,
++    /// The connection has to be made again.
++    again: AtomicBool,
++    /// The key cannot sign the way TLS 1.3 wants.
++    only_tls12: AtomicBool,
++}
++
++impl ResolvesClientCert for Host {
++    fn resolve(
++        &self,
++        issuers: &[&[u8]],
++        schemes: &[SignatureScheme],
++    ) -> Option<Arc<CertifiedKey>> {
++        let start = Instant::now();
++        let issuers: Vec<_> = issuers.iter().map(|name| STANDARD.encode(name)).collect();
++        let answer = ask(&format!("elegir\t{}\t{}", self.name, issuers.join(",")))?;
++        if start.elapsed() > PATIENCE {
++            self.again.store(true, Ordering::SeqCst);
++        }
++        let mut parts = answer.split('\t');
++        if parts.next() != Some("cert") {
++            return None;
++        }
++        let id = parts.next()?.to_string();
++        let chain = parts
++            .next()?
++            .split(',')
++            .map(|der| STANDARD.decode(der).map(CertificateDer::from))
++            .collect::<Result<Vec<_>, _>>()
++            .ok()?;
++        let key = RemoteKey {
++            id,
++            schemes: parts
++                .next()?
++                .split(',')
++                .filter_map(|scheme| u16::from_str_radix(scheme, 16).ok())
++                .map(SignatureScheme::from)
++                .collect(),
++        };
++        if !key.schemes.iter().any(|scheme| schemes.contains(scheme)) {
++            debug!("{}: the key cannot sign with {schemes:?}", self.name);
++            // A Spanish identity card, for one, only knows the signatures of TLS 1.2.
++            if !self.only_tls12.swap(true, Ordering::SeqCst) {
++                self.again.store(true, Ordering::SeqCst);
++            }
++            return None;
++        }
++        self.sent.store(true, Ordering::SeqCst);
++        Some(Arc::new(CertifiedKey::new(chain, Arc::new(key))))
++    }
++
++    fn has_certs(&self) -> bool {
++        true
++    }
++}
++
++/// The TLS configuration of every host, made from a common one.
++#[derive(Clone)]
++pub struct Configurations {
++    normal: Arc<ClientConfig>,
++    tls12: Arc<ClientConfig>,
++    hosts: Arc<Mutex<HashMap<String, HostConfigurations>>>,
++}
++
++type HostConfigurations = (Arc<Host>, Arc<ClientConfig>, Arc<ClientConfig>);
++
++/// One attempt to connect with a host.
++pub struct Attempt {
++    host: Option<Arc<Host>>,
++    pub config: Arc<ClientConfig>,
++}
++
++impl Configurations {
++    pub fn new(normal: ClientConfig, tls12: ClientConfig) -> Self {
++        Self {
++            normal: Arc::new(normal),
++            tls12: Arc::new(tls12),
++            hosts: Default::default(),
++        }
++    }
++
++    pub fn attempt(&self, destination: &http::Uri) -> Attempt {
++        let name = match (destination.scheme_str(), destination.authority()) {
++            (Some("https"), Some(authority)) if std::env::var_os("FERRITA_SELLO").is_some() => {
++                match authority.port_u16() {
++                    None | Some(443) => authority.host().to_string(),
++                    Some(port) => format!("{}:{port}", authority.host()),
++                }
++            },
++            _ => {
++                return Attempt {
++                    host: None,
++                    config: self.normal.clone(),
++                };
++            },
++        };
++        let mut hosts = self.hosts.lock();
++        let (host, normal, tls12) = hosts.entry(name).or_insert_with_key(|name| {
++            let host = Arc::new(Host {
++                name: name.clone(),
++                sent: AtomicBool::new(false),
++                again: AtomicBool::new(false),
++                only_tls12: AtomicBool::new(false),
++            });
++            let with_host = |config: &ClientConfig| {
++                let mut config = config.clone();
++                config.client_auth_cert_resolver = host.clone();
++                Arc::new(config)
++            };
++            let (normal, tls12) = (with_host(&self.normal), with_host(&self.tls12));
++            (host, normal, tls12)
++        });
++        Attempt {
++            host: Some(host.clone()),
++            config: if host.only_tls12.load(Ordering::SeqCst) {
++                tls12.clone()
++            } else {
++                normal.clone()
++            },
++        }
++    }
++}
++
++impl Attempt {
++    /// Whether the connection has to be thrown away and made again.
++    pub fn again(&self) -> bool {
++        self.host
++            .as_ref()
++            .is_some_and(|host| host.again.swap(false, Ordering::SeqCst))
++    }
++
++    /// The connection could not be made. If a certificate was sent, perhaps it was not
++    /// the right one, so next time the person has to choose again.
++    pub fn failed(&self) {
++        if let Some(host) = &self.host {
++            if host.sent.swap(false, Ordering::SeqCst) {
++                ask(&format!("olvida\t{}", host.name));
++            }
++        }
++    }
++}
++
++/// The certificate of the signing service of this very computer. It is made there, and
++/// nobody else has its key, so it is accepted without any authority behind.
++pub fn is_local_signer(certificate: &CertificateDer<'_>, server_name: &ServerName<'_>) -> bool {
++    let ServerName::IpAddress(IpAddr::V4(address)) = server_name else {
++        return false;
++    };
++    *address.as_ref() == [127, 0, 0, 1] &&
++        std::env::var_os("FERRITA_AFIRMA")
++            .and_then(|folder| {
++                std::fs::read(std::path::Path::new(&folder).join("hoja.cer")).ok()
++            })
++            .is_some_and(|expected| !expected.is_empty() && expected == certificate.as_ref())
++}
+diff --git a/components/net/tests/main.rs b/components/net/tests/main.rs
+index a68d1eb9a..03baccd3c 100644
+--- a/components/net/tests/main.rs
++++ b/components/net/tests/main.rs
+@@ -29,7 +29,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
+ use devtools_traits::DevtoolsControlMsg;
+ use embedder_traits::{AuthenticationResponse, EmbedderMsg, EmbedderProxy, GenericEmbedderProxy};
+ use net::async_runtime::spawn_blocking_task;
+-use net::connector::{CACertificates, create_http_client, create_tls_config};
++use net::connector::{CACertificates, create_http_client};
+ use net::embedder::NetToEmbedderMsg;
+ use net::fetch::cors_cache::CorsCache;
+ use net::fetch::methods::{self, FetchContext};
+@@ -117,11 +117,11 @@ fn create_http_state(fc: Option<GenericEmbedderProxy<NetToEmbedderMsg>>) -> Http
+         cors_cache: RwLock::new(net::fetch::cors_cache::CorsCache::default()),
+         history_states: RwLock::new(FxHashMap::default()),
+         http_cache: net::http_cache::HttpCache::new(net::http_cache::HttpCacheAssignment::Public),
+-        client: create_http_client(create_tls_config(
++        client: create_http_client(
+             net::connector::CACertificates::Default,
+             false, /* ignore_certificate_errors */
+             override_manager.clone(),
+-        )),
++        ),
+         override_manager,
+         embedder_proxy: fc.unwrap_or_else(|| create_generic_embedder_proxy()),
+     }

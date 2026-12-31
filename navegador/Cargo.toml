@@ -1,0 +1,27 @@
+[package]
+name = "motor-web"
+version = "0.9.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Motor con JavaScript del navegador de Ferrita OS: Servo, dibujando en memoria compartida"
+
+[dependencies]
+# Servo 0.9.0 con nuestros cambios (parches/servo-0.9.0.patch), que construir.sh prepara en /work/servo.
+servo = { path = "/work/servo/components/servo", default-features = false, features = ["aws-lc-rs", "bundled", "harfrust", "js_jit", "webgl", "subtlecrypto", "brotli-compression-stream", "media-gstreamer"] }
+servo-allocator = { path = "/work/servo/components/allocator", features = ["use-jemalloc"] }
+dpi = "0.1"
+euclid = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
+url = "2"
+memmap2 = "0.9"
+
+[profile.release]
+opt-level = 3
+strip = true
+debug = false
+
+[workspace]
+
+# Con los cambios de Ferrita (parches/stylo-0.25.0.patch).
+[patch.crates-io]
+stylo = { path = "/work/stylo" }

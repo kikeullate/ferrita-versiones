@@ -1,0 +1,281 @@
+//! El motor web de Ferrita: Servo sin ventana. Dibuja las páginas en memoria compartida y habla por la entrada y la salida
+//! estándar con el programa `navegador`, que pone la ventana, las pestañas y los menús.
+//!
+//! Va en un proceso aparte por dos motivos: necesita la biblioteca de C del sistema (lleva SpiderMonkey y GStreamer), y si
+//! una página lo tumba, la ventana sigue ahí y lo vuelve a arrancar.
+mod bajar;
+mod linea;
+use bajar::{Bajadas, Noticia};
+use linea::{partir, unir};
+use memmap2::MmapMut;
+use servo::{*, CSSPixel, DeviceIndependentPixel, DevicePixel};
+use std::{cell::{Cell, RefCell}, collections::{BTreeMap, BTreeSet}, fs, io::{BufRead, Write}, path::PathBuf, rc::Rc, str::FromStr, sync::mpsc::{channel, Sender}, time::Duration};
+use dpi::PhysicalSize;
+use euclid::{Point2D, Scale};
+use url::Url;
+
+enum Suceso { Despierta, Orden(Vec<String>), Fin }
+#[derive(Clone)] struct Despertador(Sender<Suceso>);
+impl EventLoopWaker for Despertador { fn clone_box(&self) -> Box<dyn EventLoopWaker> { Box::new(self.clone()) } fn wake(&self) { let _ = self.0.send(Suceso::Despierta); } }
+
+fn di(c: &[&str]) { let mut s = std::io::stdout().lock(); let _ = s.write_all(unir(c).as_bytes()).and_then(|()| s.flush()); }
+macro_rules! di { ($($x:expr),* $(,)?) => { di(&[$(&$x.to_string()),*]) } }
+
+/// Memoria compartida con la ventana: dos fotogramas, para que uno se dibuje mientras el otro se mira.
+struct Lienzo { ruta: PathBuf, mapa: MmapMut, w: u32, h: u32, ocupado: [bool; 2] }
+impl Lienzo {
+    fn nuevo(ruta: PathBuf, w: u32, h: u32) -> std::io::Result<Self> {
+        let _ = fs::remove_file(&ruta);
+        use std::os::unix::fs::OpenOptionsExt;
+        let f = fs::File::options().read(true).write(true).create_new(true).mode(0o600).open(&ruta)?; f.set_len(w as u64 * h as u64 * 8)?;
+        Ok(Self { mapa: unsafe { MmapMut::map_mut(&f)? }, ruta, w, h, ocupado: [false; 2] })
+    }
+}
+impl Drop for Lienzo { fn drop(&mut self) { let _ = fs::remove_file(&self.ruta); } }
+
+struct Pestana { w: WebView, sucia: Cell<bool> }
+/// Algo que la página ha pedido y que espera la respuesta de la ventana.
+enum Pregunta { Lista(SelectElement), Color(ColorPicker), Fichero(FilePicker), Dialogo(SimpleDialog), Menu(ContextMenu), Permiso(PermissionRequest), Clave(AuthenticationRequest), Salir(AllowOrDenyRequest), Pegar(StringRequest) }
+struct Motor { servo: RefCell<Option<Servo>>, gl: Rc<dyn RenderingContext>, p: RefCell<BTreeMap<u64, Pestana>>, activa: Cell<u64>, lienzo: RefCell<Option<Lienzo>>, preguntas: RefCell<BTreeMap<u64, Pregunta>>, n: Cell<u64>, pista: Cell<Option<EmbedderControlId>>, carpeta: PathBuf, tam: Cell<(u32, u32, f32)>, tema: Cell<Option<Theme>>, bajadas: RefCell<Bajadas<DownloadId>>, claras: RefCell<Claras>, yo: RefCell<std::rc::Weak<Motor>> }
+
+/// Las webs que la persona quiere ver en claro aunque el tema sea oscuro. Una por línea, en la carpeta del motor.
+struct Claras { ruta: PathBuf, l: BTreeSet<String> }
+impl Claras {
+    fn leer(ruta: PathBuf) -> Self { Self { l: fs::read_to_string(&ruta).unwrap_or_default().lines().map(String::from).collect(), ruta } }
+    fn sitio(u: &Url) -> String { u.host_str().map_or_else(|| u.scheme().into(), |h| h.strip_prefix("www.").unwrap_or(h).into()) }
+    fn esta(&self, u: &Url) -> bool { self.l.contains(&Self::sitio(u)) }
+    fn cambiar(&mut self, u: &Url) { *self = Self::leer(std::mem::take(&mut self.ruta)); let s = Self::sitio(u); if !self.l.remove(&s) { self.l.insert(s); } let t: String = self.l.iter().map(|s| format!("{s}\n")).collect(); if let Err(e) = fs::write(&self.ruta, t) { eprintln!("motor-web: {e}") } }
+}
+
+fn caja(r: servo::DeviceIntRect) -> [String; 4] { [r.min.x.to_string(), r.min.y.to_string(), r.width().to_string(), r.height().to_string()] }
+fn si(x: bool) -> &'static str { if x { "1" } else { "0" } }
+
+impl Motor {
+    fn cual(&self, w: &WebView) -> u64 { self.p.borrow().iter().find(|(_, p)| p.w == *w).map_or(0, |(i, _)| *i) }
+    fn web(&self, id: u64) -> Option<WebView> { self.p.borrow().get(&id).map(|p| p.w.clone()) }
+    fn numero(&self) -> u64 { self.n.set(self.n.get() + 1); self.n.get() }
+    fn preguntar(&self, p: Pregunta) -> u64 { let n = self.numero(); self.preguntas.borrow_mut().insert(n, p); n }
+    fn delegado(&self) -> Rc<Motor> { self.yo.borrow().upgrade().unwrap() }
+    fn poner(&self, id: u64, w: WebView, u: Option<&Url>) {
+        let (_, _, e) = self.tam.get(); w.set_hidpi_scale_factor(Scale::new(e)); 
+        self.entonar(&w, u); self.p.borrow_mut().insert(id, Pestana { w, sucia: Cell::new(true) });
+    }
+    /// Le dice a una pestaña si toca verla en oscuro: manda el tema, salvo en las webs que se han pedido en claro.
+    fn entonar(&self, w: &WebView, u: Option<&Url>) -> bool { let clara = u.is_some_and(|u| self.claras.borrow().esta(u)); if let Some(t) = self.tema.get() { w.notify_theme_change(if clara { Theme::Light } else { t }) } clara }
+    fn ver(&self, id: u64) {
+        // Con una pestaña que no existe (la 0), se esconden todas: así una página que no se ve apenas gasta.
+        for (i, p) in self.p.borrow().iter() { if *i != id { p.w.set_focused(false); p.w.hide() } }
+        self.activa.set(id); let Some(w) = self.web(id) else { return };
+        let (a, b, e) = self.tam.get();
+        w.set_hidpi_scale_factor(Scale::new(e)); w.resize(PhysicalSize::new(a, b)); w.show(); w.set_focused(true);
+        if let Some(p) = self.p.borrow().get(&id) { p.sucia.set(true) }
+    }
+    /// Dibuja la pestaña que se está viendo, si ha cambiado y la ventana ya ha recogido alguno de los dos fotogramas.
+    fn dibujar(&self) {
+        let id = self.activa.get(); let Some(w) = self.p.borrow().get(&id).filter(|p| p.sucia.get()).map(|p| p.w.clone()) else { return };
+        let t = self.gl.size(); let mut l = self.lienzo.borrow_mut();
+        if l.as_ref().is_none_or(|l| (l.w, l.h) != (t.width, t.height)) {
+            let ruta = self.carpeta.join(format!("ferrita-web-{}-{}", std::process::id(), self.numero()));
+            *l = match Lienzo::nuevo(ruta, t.width, t.height) { Ok(l) => Some(l), Err(e) => { eprintln!("motor-web: {e}"); return } };
+            let l = l.as_ref().unwrap(); di!("lienzo", l.ruta.display(), l.w, l.h);
+        }
+        let l = l.as_mut().unwrap(); let Some(k) = l.ocupado.iter().position(|o| !o) else { return };
+        if let Some(p) = self.p.borrow().get(&id) { p.sucia.set(false) }
+        w.paint();
+        let n = l.w as usize * l.h as usize * 4; let gl = self.gl.gleam_gl_api();
+        self.gl.prepare_for_rendering();
+        // Al revés de como lo quiere la pantalla: la fila de abajo va primero. Le da la vuelta la ventana al copiarlo.
+        gl.read_pixels_into_buffer(0, 0, l.w as i32, l.h as i32, 0x80E1 /* BGRA */, 0x1401 /* UNSIGNED_BYTE */, &mut l.mapa[k * n..(k + 1) * n]);
+        self.gl.present(); l.ocupado[k] = true; di!("foto", id, k);
+    }
+    fn orden(&self, o: &[String]) -> bool {
+        let t = |i: usize| o.get(i).map_or("", String::as_str); let n = |i: usize| t(i).parse::<f64>().unwrap_or(0.); let id = t(1).parse::<u64>().unwrap_or(0);
+        let punto = |i: usize| WebViewPoint::from(Point2D::<f32, DevicePixel>::new(n(i) as f32, n(i + 1) as f32));
+        match t(0) {
+            "abrir" => {
+                let u = Url::parse(t(2)).unwrap_or_else(|_| Url::parse("about:blank").unwrap());
+                let w = { let s = self.servo.borrow(); WebViewBuilder::new(s.as_ref().unwrap(), self.gl.clone()).delegate(self.delegado()).clipboard_delegate(self.delegado()).hidpi_scale_factor(Scale::new(self.tam.get().2)).url(u.clone()).build() };
+                w.hide(); self.poner(id, w, Some(&u));
+            }
+            "ver" => self.ver(id),
+            "tam" => { let (w, h) = ((n(1) as u32).clamp(1, 16384), (n(2) as u32).clamp(1, 16384)); let e = (n(3) as f32).clamp(0.5, 8.); self.tam.set((w, h, e)); if let Some(p) = self.web(self.activa.get()) { p.set_hidpi_scale_factor(Scale::new(e)); p.resize(PhysicalSize::new(w, h)); if let Some(p) = self.p.borrow().get(&self.activa.get()) { p.sucia.set(true) } } else { self.gl.resize(PhysicalSize::new(w, h)) } }
+            "zoom" => if let Some(w) = self.web(id) { w.set_page_zoom((n(2) as f32).clamp(0.2, 5.)) },
+            "tema" => { let x = if t(1) == "claro" { Theme::Light } else { Theme::Dark }; self.tema.set(Some(x)); fondo(x); for p in self.p.borrow().values() { self.entonar(&p.w, p.w.url().as_ref()); } }
+            "claridad" => if let Some(u) = self.web(id).and_then(|w| w.url()) { self.claras.borrow_mut().cambiar(&u); for (i, p) in self.p.borrow().iter() { let c = self.entonar(&p.w, p.w.url().as_ref()); di!("clara", i, si(c)) } }
+            "visto" => if let Some(l) = &mut *self.lienzo.borrow_mut() && t(1) == l.ruta.to_string_lossy() && let Some(x) = l.ocupado.get_mut(n(2) as usize) { *x = false },
+            "cerrar" => { let p = self.p.borrow_mut().remove(&id); drop(p) }
+            "responde" => { let p = self.preguntas.borrow_mut().remove(&id); if let Some(p) = p { self.responder(p, &o[2..]) } }
+            "nobajar" => { let i = self.bajadas.borrow_mut().quitar(id); if let (Some(i), Some(s)) = (i, &*self.servo.borrow()) { s.cancel_download(i) } }
+            "borrar" => { if let Some(s) = &*self.servo.borrow() { s.site_data_manager().clear_cookies(None); } }
+            "fin" => return false,
+            _ => if let Some(w) = self.web(id) { match t(0) {
+                "ir" => if let Ok(u) = Url::parse(t(2)) { self.entonar(&w, Some(&u)); w.load(u) },
+                "atras" => { if w.can_go_back() { w.go_back(1); } } "adelante" => { if w.can_go_forward() { w.go_forward(1); } }
+                "recargar" => w.reload(), "ventana" => w.exit_fullscreen(),
+                "parar" => w.evaluate_javascript("window.stop()", |_| {}),
+                "raton" => { w.notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(punto(2)))); }
+                "fuera" => { w.notify_input_event(InputEvent::MouseLeftViewport(MouseLeftViewportEvent::default())); }
+                "boton" => {
+                    let b = match t(3) { "1" => MouseButton::Primary, "2" => MouseButton::Secondary, "3" => MouseButton::Auxiliary, "4" => MouseButton::Back, "5" => MouseButton::Forward, _ => return true };
+                    w.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(if t(2) == "1" { MouseButtonAction::Down } else { MouseButtonAction::Up }, b, punto(4))));
+                }
+                "rueda" => { w.notify_input_event(InputEvent::Wheel(WheelEvent::new(WheelDelta { x: n(2), y: n(3), z: 0., mode: WheelMode::DeltaPixel }, punto(4), modos(n(6) as u32)))); }
+                "tecla" => {
+                    // Al soltar Control, la página ya no debe creer que sigue pulsada, y al revés.
+                    let mut q = modos(n(5) as u32); q.set(match t(3) { "Control" => Modifiers::CONTROL, "Shift" => Modifiers::SHIFT, "Alt" => Modifiers::ALT, "Meta" => Modifiers::META, _ => Modifiers::empty() }, t(2) == "1");
+                    let k = KeyboardEvent::new_without_event(if t(2) == "1" { KeyState::Down } else { KeyState::Up }, Key::from_str(t(3)).unwrap_or_else(|_| Key::Character(t(3).into())), Code::from_str(t(4)).unwrap_or(Code::Unidentified), if t(4).starts_with("Numpad") { Location::Numpad } else if t(4).ends_with("Right") && t(3) != "ArrowRight" { Location::Right } else if t(4).ends_with("Left") && t(3) != "ArrowLeft" { Location::Left } else { Location::Standard }, q, t(6) == "1", false);
+                    w.notify_input_event(InputEvent::Keyboard(k));
+                }
+                "editar" => { w.notify_input_event(InputEvent::EditingAction(match t(2) { "copiar" => ClipboardAction::Copy, "cortar" => ClipboardAction::Cut, _ => ClipboardAction::Paste })); }
+                "medio" => w.notify_media_session_action_event(if t(2) == "seguir" { MediaSessionActionType::Play } else { MediaSessionActionType::Pause }),
+                "guion" => { let i = t(3).to_string(); w.evaluate_javascript(t(2), move |r| di!("dicho", i, match r { Ok(JSValue::String(t)) => t, Ok(v) => format!("{v:?}"), Err(e) => format!("error: {e:?}") })) }
+                _ => eprintln!("motor-web: no entiendo «{}»", t(0)),
+            } }
+        }
+        true
+    }
+    /// `r`: lo que ha elegido la persona; vacío si lo ha dejado sin contestar.
+    fn responder(&self, p: Pregunta, r: &[String]) {
+        let uno = r.first().map(String::as_str);
+        match p {
+            Pregunta::Lista(mut s) => { if uno.is_some() { s.select(r.iter().filter_map(|x| x.parse().ok()).collect()) } s.submit() }
+            Pregunta::Color(mut c) => { if let Some(v) = uno.and_then(|x| u32::from_str_radix(x, 16).ok()) { c.select(Some(RgbColor { red: (v >> 16) as u8, green: (v >> 8) as u8, blue: v as u8 })) } c.submit() }
+            Pregunta::Fichero(mut f) => if uno.is_some() { f.select(&r.iter().map(PathBuf::from).collect::<Vec<_>>()); f.submit() } else { f.dismiss() },
+            Pregunta::Dialogo(d) => match (d, uno) { (SimpleDialog::Prompt(mut p), Some(t)) => { p.set_current_value(t); p.confirm() } (d, Some(_)) => d.confirm(), (d, None) => d.dismiss() },
+            Pregunta::Menu(m) => match uno.and_then(accion) { Some(a) => m.select(a), None => m.dismiss() },
+            Pregunta::Permiso(p) => if uno == Some("1") { p.allow() } else { p.deny() },
+            Pregunta::Salir(p) => if uno == Some("1") { p.allow() } else { p.deny() },
+            Pregunta::Clave(a) => if let [u, c] = r { a.authenticate(u.clone(), c.clone()) },
+            Pregunta::Pegar(p) => match uno { Some(t) => p.success(t.into()), None => p.failure("no hay texto".into()) },
+        }
+    }
+}
+fn modos(m: u32) -> Modifiers { let mut o = Modifiers::empty(); o.set(Modifiers::CONTROL, m & 1 != 0); o.set(Modifiers::SHIFT, m & 2 != 0); o.set(Modifiers::ALT, m & 4 != 0); o.set(Modifiers::META, m & 8 != 0); o }
+const ACCIONES: [(ContextMenuAction, &str); 11] = [(ContextMenuAction::GoBack, "atras"), (ContextMenuAction::GoForward, "adelante"), (ContextMenuAction::Reload, "recargar"), (ContextMenuAction::CopyLink, "copiar-enlace"), (ContextMenuAction::OpenLinkInNewWebView, "abrir-enlace"), (ContextMenuAction::CopyImageLink, "copiar-imagen"), (ContextMenuAction::OpenImageInNewView, "abrir-imagen"), (ContextMenuAction::Cut, "cortar"), (ContextMenuAction::Copy, "copiar"), (ContextMenuAction::Paste, "pegar"), (ContextMenuAction::SelectAll, "todo")];
+fn accion(t: &str) -> Option<ContextMenuAction> { ACCIONES.iter().find(|a| a.1 == t).map(|a| a.0) }
+
+impl WebViewDelegate for Motor {
+    fn screen_geometry(&self, _: WebView) -> Option<ScreenGeometry> { let (w, h, _) = self.tam.get(); let t = euclid::Size2D::new(w as i32, h as i32); Some(ScreenGeometry { size: t, available_size: t, window_rect: servo::DeviceIntRect::from_size(t) }) }
+    fn notify_url_changed(&self, w: WebView, u: Url) { let id = self.cual(&w); di!("clara", id, si(self.entonar(&w, Some(&u)))); di!("url", id, u) }
+    fn notify_page_title_changed(&self, w: WebView, t: Option<String>) { di!("titulo", self.cual(&w), t.unwrap_or_default()) }
+    fn notify_status_text_changed(&self, w: WebView, t: Option<String>) { di!("estado", self.cual(&w), t.unwrap_or_default()) }
+    fn notify_load_status_changed(&self, w: WebView, s: LoadStatus) { di!("carga", self.cual(&w), match s { LoadStatus::Started => 0, LoadStatus::HeadParsed => 1, LoadStatus::Complete => 2, LoadStatus::Stopped => 3 }) }
+    fn notify_cursor_changed(&self, w: WebView, c: Cursor) { di!("cursor", self.cual(&w), format!("{c:?}")) }
+    fn notify_new_frame_ready(&self, w: WebView) { if let Some(p) = self.p.borrow().get(&self.cual(&w)) { p.sucia.set(true) } }
+    fn notify_history_changed(&self, w: WebView, v: Vec<Url>, i: usize) { di!("historia", self.cual(&w), i, v.len()) }
+    fn notify_favicon_changed(&self, w: WebView) {
+        let Some(i) = w.favicon() else { return }; let k = (i.width.max(i.height) / 32).max(1); let mut s = String::new(); let d = i.data();
+        let bgra = matches!(i.format, PixelFormat::BGRA8); if !bgra && !matches!(i.format, PixelFormat::RGBA8) { return }
+        for y in (0..i.height).step_by(k as usize) { for x in (0..i.width).step_by(k as usize) { let p = ((y * i.width + x) * 4) as usize; let Some(c) = d.get(p..p + 4) else { return }; let (r, b) = if bgra { (c[2], c[0]) } else { (c[0], c[2]) }; s += &format!("{r:02x}{:02x}{b:02x}{:02x}", c[1], c[3]) } }
+        di!("icono", self.cual(&w), i.width.div_ceil(k), i.height.div_ceil(k), s)
+    }
+    fn notify_closed(&self, w: WebView) { let id = self.cual(&w); let p = self.p.borrow_mut().remove(&id); drop(p); di!("cerrada", id) }
+    fn notify_crashed(&self, w: WebView, r: String, _: Option<String>) { di!("caida", self.cual(&w), r) }
+    fn notify_fullscreen_state_changed(&self, w: WebView, c: bool) { di!("completa", self.cual(&w), si(c)) }
+    fn notify_media_session_event(&self, w: WebView, e: MediaSessionEvent) {
+        let id = self.cual(&w); match e { MediaSessionEvent::SetMetadata(m) => di!("medio", id, "datos", m.title, m.artist), MediaSessionEvent::PlaybackStateChange(s) => di!("medio", id, "estado", si(matches!(s, MediaSessionPlaybackState::Playing))), _ => {} }
+    }
+    fn request_navigation(&self, w: WebView, n: NavigationRequest) {
+        // Los enlaces de correo, de torrents y demás no son para el motor.
+        if matches!(n.url.scheme(), "http" | "https" | "file" | "data" | "blob" | "about" | "javascript") { n.allow() } else { di!("externa", self.cual(&w), n.url); n.deny() }
+    }
+    fn request_unload(&self, w: WebView, p: AllowOrDenyRequest) { let id = self.cual(&w); let n = self.preguntar(Pregunta::Salir(p)); di!("salir", id, n) }
+    fn request_create_new(&self, padre: WebView, r: CreateNewWebViewRequest) {
+        let id = 1 << 32 | self.numero(); let w = r.builder(self.gl.clone()).delegate(self.delegado()).clipboard_delegate(self.delegado()).hidpi_scale_factor(Scale::new(self.tam.get().2)).build();
+        w.hide(); self.poner(id, w, None); di!("nueva", id, self.cual(&padre))
+    }
+    fn request_permission(&self, w: WebView, p: PermissionRequest) { let (id, q) = (self.cual(&w), format!("{:?}", p.feature())); let n = self.preguntar(Pregunta::Permiso(p)); di!("permiso", id, n, q) }
+    fn request_authentication(&self, w: WebView, a: AuthenticationRequest) { let (id, u, x) = (self.cual(&w), a.url().to_string(), a.for_proxy()); let n = self.preguntar(Pregunta::Clave(a)); di!("clave", id, n, u, si(x)) }
+    fn show_notification(&self, w: WebView, n: Notification) { di!("aviso", self.cual(&w), n.title, n.body) }
+    fn show_console_message(&self, _: WebView, _: ConsoleLogLevel, m: String) { if std::env::var_os("FERRITA_WEB_CONSOLA").is_some() { eprintln!("consola: {m}") } }
+    fn show_embedder_control(&self, w: WebView, c: EmbedderControl) {
+        let id = self.cual(&w).to_string();
+        match c {
+            EmbedderControl::SelectElement(s) => {
+                let b = caja(s.position()); let varios = s.allow_select_multiple(); let e = s.selected_options(); let mut v = vec![]; let mut op = |o: &SelectElementOption, dentro: bool| v.extend([o.id.to_string(), format!("{}{}{}", if dentro { "d" } else { "" }, if o.is_disabled { "x" } else { "" }, if e.contains(&o.id) { "e" } else { "" }), o.label.clone()]);
+                let mut grupos = vec![];
+                for o in s.options() { match o { SelectElementOptionOrOptgroup::Option(o) => op(o, false), SelectElementOptionOrOptgroup::Optgroup { label, options } => { grupos.push((options.first().map(|o| o.id), label.clone())); for o in options { op(o, true) } } } }
+                for (i, l) in grupos { if let Some(i) = i { let k = v.chunks(3).position(|c| c[0] == i.to_string()).unwrap_or(0) * 3; v.splice(k..k, ["-1".to_string(), "g".into(), l]); } }
+                let n = self.preguntar(Pregunta::Lista(s)).to_string(); let mut l = vec!["lista", &id, &n]; l.extend(b.iter().map(String::as_str)); l.push(si(varios)); l.extend(v.iter().map(String::as_str)); di(&l)
+            }
+            EmbedderControl::ColorPicker(c) => { let b = caja(c.position()); let v = c.current_color().map_or("000000".into(), |c| format!("{:02x}{:02x}{:02x}", c.red, c.green, c.blue)); let n = self.preguntar(Pregunta::Color(c)); di!("color", id, n, b[0], b[1], b[2], b[3], v) }
+            EmbedderControl::FilePicker(f) => { let (v, d) = (f.allow_select_multiple(), f.select_directory()); let p = f.filter_patterns().iter().map(|p| p.0.clone()).collect::<Vec<_>>().join(","); let n = self.preguntar(Pregunta::Fichero(f)); di!("fichero", id, n, si(v), si(d), p) }
+            EmbedderControl::SimpleDialog(d) => { let (q, m, v) = match &d { SimpleDialog::Alert(d) => ("aviso", d.message(), ""), SimpleDialog::Confirm(d) => ("confirmar", d.message(), ""), SimpleDialog::Prompt(d) => ("pedir", d.message(), d.current_value()) }; let (m, v) = (m.to_string(), v.to_string()); let n = self.preguntar(Pregunta::Dialogo(d)); di!("dialogo", id, n, q, m, v) }
+            EmbedderControl::ContextMenu(m) => {
+                let b = caja(m.position()); let e = m.element_info(); let mut v = vec![b[0].clone(), b[1].clone(), e.link_url.as_ref().map(Url::to_string).unwrap_or_default(), e.image_url.as_ref().map(Url::to_string).unwrap_or_default()];
+                for i in m.items() { match i { ContextMenuItem::Item { action, enabled, .. } => v.push(format!("{}{}", if *enabled { "" } else { "-" }, ACCIONES.iter().find(|a| a.0 == *action).map_or("", |a| a.1))), ContextMenuItem::Separator => v.push("|".into()) } }
+                let n = self.preguntar(Pregunta::Menu(m)).to_string(); let mut l = vec!["menu", &id, &n]; l.extend(v.iter().map(String::as_str)); di(&l)
+            }
+            EmbedderControl::InputMethod(i) => { let b = caja(i.position()); di!("escribe", id, b[0], b[1], b[2], b[3]) }
+            EmbedderControl::Tooltip(t) => { let b = caja(t.position); self.pista.set(Some(t.id)); di!("pista", id, b[0], b[1], b[2], b[3], si(t.is_validation_message), t.text) }
+        }
+    }
+    fn hide_embedder_control(&self, w: WebView, c: EmbedderControlId) {
+        if self.pista.get() == Some(c) { self.pista.set(None); di!("pista", self.cual(&w)); return }
+        let n = self.preguntas.borrow().iter().find(|(_, p)| match p { Pregunta::Lista(x) => x.id() == c, Pregunta::Color(x) => x.id() == c, Pregunta::Fichero(x) => x.id() == c, Pregunta::Menu(x) => x.id() == c, _ => false }).map(|(n, _)| *n);
+        if let Some(n) = n { let p = self.preguntas.borrow_mut().remove(&n); drop(p); di!("olvida", self.cual(&w), n) }
+    }
+}
+struct Oficina(std::rc::Weak<Motor>);
+impl ServoDelegate for Oficina {
+    fn notify_error(&self, e: ServoError) { eprintln!("motor-web: {e:?}") }
+    fn show_notification(&self, n: Notification) { di!("aviso", 0, n.title, n.body) }
+    fn notify_download(&self, id: DownloadId, e: DownloadEvent) {
+        let Some(m) = self.0.upgrade() else { return }; let mut b = m.bajadas.borrow_mut();
+        let corta = || if let Some(s) = &*m.servo.borrow() { s.cancel_download(id) };
+        let cuenta = |n: Noticia| match n { Noticia::Va(n, b) => di!("bajado", n, b), Noticia::Acaba(n, r) => di!("bajada", n, 1, r.display()), Noticia::Falla(n, e) => di!("bajada", n, 0, e), Noticia::Empieza(..) => {} };
+        match e {
+            DownloadEvent::Started { webview_id, url, content_disposition, suggested_name, content_type, length } => {
+                let p = webview_id.and_then(|w| m.p.borrow().iter().find(|(_, p)| p.w.id() == w).map(|(i, _)| *i)).unwrap_or(0);
+                let n = bajar::nombre(content_disposition.as_deref(), suggested_name.as_deref(), &url, content_type.as_deref());
+                match b.empieza(id, &n) { Noticia::Empieza(n, r) => di!("descarga", p, n, r.display(), length.unwrap_or(0)), e => { cuenta(e); corta() } }
+            }
+            DownloadEvent::Data(d) => match b.trozo(id, &d) { Ok(n) => if let Some(n) = n { cuenta(n) }, Err(n) => { cuenta(n); corta() } },
+            DownloadEvent::Finished(bien) => if let Some(n) = b.acaba(id, bien) { cuenta(n) },
+        }
+    }
+}
+impl ClipboardDelegate for Motor {
+    fn clear(&self, _: WebView) { di!("copiar", "") }
+    fn get_text(&self, w: WebView, r: StringRequest) { let id = self.cual(&w); let n = self.preguntar(Pregunta::Pegar(r)); di!("pegar", id, n) }
+    fn set_text(&self, _: WebView, t: String) { di!("copiar", t) }
+}
+
+/// Lo que se ve antes de que haya página, del color del tema: en oscuro, nada de fogonazos blancos.
+fn fondo(t: Theme) {
+    let mut p = servo::prefs::get().clone(); p.shell_background_color_rgba = if t == Theme::Light { [1., 1., 1., 1.] } else { [18. / 255., 22. / 255., 26. / 255., 1.] };
+    servo::prefs::set(p);
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect(); let casa = PathBuf::from(std::env::var("HOME").unwrap_or("/".into()));
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let datos = casa.join(".local/share/ferrita/web"); let _ = fs::create_dir_all(&datos);
+    // La memoria compartida: la carpeta del usuario en la RAM, que nadie más puede leer.
+    let carpeta = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or("/dev/shm".into());
+    let bajadas = std::env::var_os("FERRITA_WEB_DESCARGAS").map(PathBuf::from).unwrap_or_else(|| casa.join("Descargas"));
+    let (tx, rx) = channel();
+    let t2 = tx.clone(); std::thread::spawn(move || { for l in std::io::stdin().lock().lines() { let Ok(l) = l else { break }; if t2.send(Suceso::Orden(partir(&l))).is_err() { break } } let _ = t2.send(Suceso::Fin); });
+    let tam = PhysicalSize::new(1024, 700);
+    // La tarjeta gráfica si se puede; si no, el procesador.
+    let gl: Rc<dyn RenderingContext> = match SoftwareRenderingContext::new_with_graphics_card(tam).or_else(|e| { eprintln!("motor-web: sin tarjeta gráfica ({e:?}), dibujo con el procesador"); SoftwareRenderingContext::new(tam) }) { Ok(g) => Rc::new(g), Err(e) => { di!("error", format!("{e:?}")); std::process::exit(1) } };
+    let _ = gl.make_current(); eprintln!("motor-web: dibuja {}", gl.gleam_gl_api().get_string(0x1F01));
+    let mut p = Preferences::default(); p.layout_scrollbars_enabled = true; p.layout_dark_pages_enabled = true; p.shell_background_color_rgba = [18. / 255., 22. / 255., 26. / 255., 1.];
+    for x in a.iter().filter_map(|x| x.strip_prefix("--pref=")) { let (k, v) = x.split_once('=').unwrap_or((x, "true")); p.set_value(k, PrefValue::from_booleanish_str(v)) }
+    let claras = Claras::leer(datos.join("claras"));
+    let opts = Opts { config_dir: Some(datos), certificate_path: std::env::var("FERRITA_WEB_CERTIFICADOS").ok(), ..Default::default() };
+    let servo = ServoBuilder::default().opts(opts).preferences(p).event_loop_waker(Box::new(Despertador(tx))).build();
+    let m = Rc::new(Motor { servo: RefCell::new(Some(servo)), gl, p: Default::default(), activa: Cell::new(0), lienzo: Default::default(), preguntas: Default::default(), n: Cell::new(0), pista: Cell::new(None), carpeta, tam: Cell::new((1024, 700, 1.)), tema: Cell::new(None), bajadas: RefCell::new(Bajadas::nueva(bajadas)), claras: RefCell::new(claras), yo: Default::default() });
+    *m.yo.borrow_mut() = Rc::downgrade(&m); if let Some(s) = &*m.servo.borrow() { s.set_delegate(Rc::new(Oficina(Rc::downgrade(&m)))) } di!("listo", env!("CARGO_PKG_VERSION"));
+    'todo: loop {
+        let Ok(mut s) = rx.recv() else { break };
+        // Se atiende todo lo que haya llegado antes de dar una vuelta al motor.
+        loop { match s { Suceso::Orden(o) => if !m.orden(&o) { break 'todo }, Suceso::Fin => break 'todo, Suceso::Despierta => {} } match rx.try_recv() { Ok(x) => s = x, Err(_) => break } }
+        if let Some(s) = &*m.servo.borrow() { s.spin_event_loop() }
+        m.dibujar();
+    }
+    // Cierre ordenado: así se guardan las cookies y los datos de las webs.
+    m.p.borrow_mut().clear(); m.preguntas.borrow_mut().clear(); m.lienzo.borrow_mut().take(); m.bajadas.borrow_mut().quitar_todas();
+    let s = m.servo.borrow_mut().take(); drop(s); std::thread::sleep(Duration::from_millis(50)); std::process::exit(0)
+}
+#[allow(unused)] type Medidas = (CSSPixel, DeviceIndependentPixel);

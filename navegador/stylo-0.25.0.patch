@@ -1,0 +1,923 @@
+diff --git a/device/servo.rs b/device/servo.rs
+index 11c4029e465660e5bf3dd5baf4bd7abf2f6aa4ce..719b5fd1c10448c643147822563f96593e22c31e 100644
+--- a/device/servo.rs
++++ b/device/servo.rs
+@@ -497,6 +497,7 @@ impl Device {
+                 SystemColor::Mark => srgb(102, 92, 0),
+                 SystemColor::Marktext => srgb(255, 255, 255),
+                 SystemColor::Selecteditem => srgb(153, 200, 255),
++                SystemColor::WebkitFocusRingColor => srgb(153, 200, 255),
+                 SystemColor::Selecteditemtext => srgb(59, 59, 59),
+             }
+         } else {
+@@ -547,6 +548,7 @@ impl Device {
+                 SystemColor::Mark => srgb(255, 235, 59),
+                 SystemColor::Marktext => srgb(0, 0, 0),
+                 SystemColor::Selecteditem => srgb(0, 102, 204),
++                SystemColor::WebkitFocusRingColor => srgb(0, 95, 204),
+                 SystemColor::Selecteditemtext => srgb(255, 255, 255),
+             }
+         }
+diff --git a/invalidation/element/invalidation_map.rs b/invalidation/element/invalidation_map.rs
+index c2c1ea51f61265e790084f390bd207baf9b91390..22509fd53340d034e55ba22cafa7de0e8d012917 100644
+--- a/invalidation/element/invalidation_map.rs
++++ b/invalidation/element/invalidation_map.rs
+@@ -703,6 +703,8 @@ fn on_pseudo_class<C: Collector>(pc: &NonTSPseudoClass, collector: &mut C) -> Re
+             return add_attr_dependency(&local_name!("size"), collector);
+         },
+         NonTSPseudoClass::Lang(..) => local_name!("lang"),
++        #[cfg(feature = "servo")]
++        NonTSPseudoClass::Dir(..) => local_name!("dir"),
+         NonTSPseudoClass::CustomState(ref name) => {
+             return add_custom_state_dependency(&name.0, collector);
+         },
+diff --git a/properties/longhands.toml b/properties/longhands.toml
+index 1a8b5a579aaaae74da8b68a6d54342ccb7733b54..2dccd276dbeb14e9dc994d7e359fe067ddb63876 100644
+--- a/properties/longhands.toml
++++ b/properties/longhands.toml
+@@ -320,7 +320,6 @@ affects = ""
+ type = "Appearance"
+ initial = "computed::Appearance::None"
+ struct = "box"
+-servo_pref = "layout.css.appearance.enabled"
+ extra_prefixes = ["webkit"]
+ spec = "https://drafts.csswg.org/css-ui-4/#propdef-appearance"
+ animation_type = "discrete"
+@@ -1605,7 +1604,6 @@ affects = "layout"
+ type = "OverscrollBehavior"
+ initial = "computed::OverscrollBehavior::Auto"
+ struct = "box"
+-servo_pref = "layout.css.overscroll-behavior.enabled"
+ logical_group = "overscroll-behavior"
+ logical = true
+ spec = "https://wicg.github.io/overscroll-behavior/#overscroll-behavior-properties"
+@@ -1616,7 +1614,6 @@ affects = "paint"
+ type = "OverscrollBehavior"
+ initial = "computed::OverscrollBehavior::Auto"
+ struct = "box"
+-servo_pref = "layout.css.overscroll-behavior.enabled"
+ logical_group = "overscroll-behavior"
+ logical = true
+ spec = "https://wicg.github.io/overscroll-behavior/#overscroll-behavior-properties"
+@@ -1627,7 +1624,6 @@ affects = "paint"
+ type = "OverscrollBehavior"
+ initial = "computed::OverscrollBehavior::Auto"
+ struct = "box"
+-servo_pref = "layout.css.overscroll-behavior.enabled"
+ logical_group = "overscroll-behavior"
+ spec = "https://wicg.github.io/overscroll-behavior/#overscroll-behavior-properties"
+ animation_type = "discrete"
+@@ -1637,7 +1633,6 @@ affects = "paint"
+ type = "OverscrollBehavior"
+ initial = "computed::OverscrollBehavior::Auto"
+ struct = "box"
+-servo_pref = "layout.css.overscroll-behavior.enabled"
+ logical_group = "overscroll-behavior"
+ spec = "https://wicg.github.io/overscroll-behavior/#overscroll-behavior-properties"
+ animation_type = "discrete"
+@@ -1791,7 +1786,6 @@ affects = "layout"
+ type = "Resize"
+ initial = "computed::Resize::None"
+ struct = "box"
+-engine = "gecko"
+ animation_type = "discrete"
+ gecko_ffi_name = "mResize"
+ spec = "https://drafts.csswg.org/css-ui/#propdef-resize"
+@@ -1843,7 +1837,6 @@ affects = "overflow"
+ type = "ScrollSnapAlign"
+ initial = "computed::ScrollSnapAlign::none()"
+ struct = "box"
+-engine = "gecko"
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-align"
+ animation_type = "discrete"
+ affects = "paint"
+@@ -1852,7 +1845,6 @@ affects = "paint"
+ type = "ScrollSnapStop"
+ initial = "computed::ScrollSnapStop::Normal"
+ struct = "box"
+-engine = "gecko"
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-stop"
+ animation_type = "discrete"
+ affects = "paint"
+@@ -1861,7 +1853,6 @@ affects = "paint"
+ type = "ScrollSnapType"
+ initial = "computed::ScrollSnapType::none()"
+ struct = "box"
+-engine = "gecko"
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-type"
+ animation_type = "discrete"
+ affects = "paint"
+@@ -3393,7 +3384,6 @@ affects = "layout"
+ type = "Length"
+ initial = "computed::Length::zero()"
+ struct = "margin"
+-engine = "gecko"
+ logical_group = "scroll-margin"
+ gecko_ffi_name = "mScrollMargin.0"
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-top"
+@@ -3403,7 +3393,6 @@ affects = ""
+ type = "Length"
+ initial = "computed::Length::zero()"
+ struct = "margin"
+-engine = "gecko"
+ logical_group = "scroll-margin"
+ gecko_ffi_name = "mScrollMargin.1"
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-right"
+@@ -3413,7 +3402,6 @@ affects = ""
+ type = "Length"
+ initial = "computed::Length::zero()"
+ struct = "margin"
+-engine = "gecko"
+ logical_group = "scroll-margin"
+ gecko_ffi_name = "mScrollMargin.2"
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-bottom"
+@@ -3423,7 +3411,6 @@ affects = ""
+ type = "Length"
+ initial = "computed::Length::zero()"
+ struct = "margin"
+-engine = "gecko"
+ logical_group = "scroll-margin"
+ gecko_ffi_name = "mScrollMargin.3"
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-left"
+@@ -3433,7 +3420,6 @@ affects = ""
+ type = "Length"
+ initial = "computed::Length::zero()"
+ struct = "margin"
+-engine = "gecko"
+ logical = true
+ logical_group = "scroll-margin"
+ gecko_ffi_name = "mScrollMargin.4"
+@@ -3444,7 +3430,6 @@ affects = ""
+ type = "Length"
+ initial = "computed::Length::zero()"
+ struct = "margin"
+-engine = "gecko"
+ logical = true
+ logical_group = "scroll-margin"
+ gecko_ffi_name = "mScrollMargin.5"
+@@ -3455,7 +3440,6 @@ affects = ""
+ type = "Length"
+ initial = "computed::Length::zero()"
+ struct = "margin"
+-engine = "gecko"
+ logical = true
+ logical_group = "scroll-margin"
+ gecko_ffi_name = "mScrollMargin.6"
+@@ -3466,7 +3450,6 @@ affects = ""
+ type = "Length"
+ initial = "computed::Length::zero()"
+ struct = "margin"
+-engine = "gecko"
+ logical = true
+ logical_group = "scroll-margin"
+ gecko_ffi_name = "mScrollMargin.7"
+@@ -3567,7 +3550,6 @@ affects = "layout"
+ type = "NonNegativeLengthPercentageOrAuto"
+ initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
+ struct = "padding"
+-engine = "gecko"
+ logical_group = "scroll-padding"
+ gecko_ffi_name = "mScrollPadding.0"
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-top"
+@@ -3577,7 +3559,6 @@ affects = ""
+ type = "NonNegativeLengthPercentageOrAuto"
+ initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
+ struct = "padding"
+-engine = "gecko"
+ logical_group = "scroll-padding"
+ gecko_ffi_name = "mScrollPadding.1"
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-right"
+@@ -3587,7 +3568,6 @@ affects = ""
+ type = "NonNegativeLengthPercentageOrAuto"
+ initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
+ struct = "padding"
+-engine = "gecko"
+ logical_group = "scroll-padding"
+ gecko_ffi_name = "mScrollPadding.2"
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-bottom"
+@@ -3597,7 +3577,6 @@ affects = ""
+ type = "NonNegativeLengthPercentageOrAuto"
+ initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
+ struct = "padding"
+-engine = "gecko"
+ logical_group = "scroll-padding"
+ gecko_ffi_name = "mScrollPadding.3"
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-left"
+@@ -3607,7 +3586,6 @@ affects = ""
+ type = "NonNegativeLengthPercentageOrAuto"
+ initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
+ struct = "padding"
+-engine = "gecko"
+ logical = true
+ logical_group = "scroll-padding"
+ gecko_ffi_name = "mScrollPadding.4"
+@@ -3618,7 +3596,6 @@ affects = ""
+ type = "NonNegativeLengthPercentageOrAuto"
+ initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
+ struct = "padding"
+-engine = "gecko"
+ logical = true
+ logical_group = "scroll-padding"
+ gecko_ffi_name = "mScrollPadding.5"
+@@ -3629,7 +3606,6 @@ affects = ""
+ type = "NonNegativeLengthPercentageOrAuto"
+ initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
+ struct = "padding"
+-engine = "gecko"
+ logical = true
+ logical_group = "scroll-padding"
+ gecko_ffi_name = "mScrollPadding.6"
+@@ -3640,7 +3616,6 @@ affects = ""
+ type = "NonNegativeLengthPercentageOrAuto"
+ initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
+ struct = "padding"
+-engine = "gecko"
+ logical = true
+ logical_group = "scroll-padding"
+ gecko_ffi_name = "mScrollPadding.7"
+@@ -3732,7 +3707,6 @@ initial = "computed::TopLayer::None"
+ 
+ [scroll-behavior]
+ struct = "box"
+-servo_pref = "layout.css.scroll-behavior.enabled"
+ spec = "https://drafts.csswg.org/cssom-view/#propdef-scroll-behavior"
+ animation_type = "discrete"
+ affects = ""
+@@ -4280,8 +4254,8 @@ type = "BoxDirection"
+ initial = "computed::BoxDirection::Normal"
+ 
+ [-moz-box-orient]
+-struct = "xul"
+-engine = "gecko"
++struct = "box"
++servo_restyle_damage = "rebuild_box"
+ spec = "Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-orient)"
+ animation_type = "discrete"
+ affects = "layout"
+diff --git a/properties/shorthands.rs b/properties/shorthands.rs
+index 34d3c1df00f617cc00e80d7f1d8eb6d3ae2f4d7c..31fbe64cf70c522d8042a75f84bc5a20e7f473c6 100644
+--- a/properties/shorthands.rs
++++ b/properties/shorthands.rs
+@@ -518,7 +518,6 @@ pub mod border {
+     }
+ }
+ 
+-#[cfg(feature = "gecko")]
+ pub mod container {
+     use super::*;
+     pub use crate::properties::generated::shorthands::container::*;
+@@ -548,9 +547,12 @@ pub mod container {
+             W: fmt::Write,
+         {
+             self.container_name.to_css(dest)?;
+-            if !self.container_type.is_normal() {
++            // This is an Option when the property has a preference in Servo.
++            if let Some(container_type) = Into::<Option<&ContainerType>>::into(self.container_type)
++                && !container_type.is_normal()
++            {
+                 dest.write_str(" / ")?;
+-                self.container_type.to_css(dest)?;
++                container_type.to_css(dest)?;
+             }
+             Ok(())
+         }
+diff --git a/properties/shorthands.toml b/properties/shorthands.toml
+index 580db5582edda1976fb32a65662a39d3a7e3f9fe..f617d48d23fc64fe14404f4809df68c40367f4b3 100644
+--- a/properties/shorthands.toml
++++ b/properties/shorthands.toml
+@@ -19,19 +19,16 @@ rule_types_allowed = ["style", "keyframe", "page", "position-try"]
+ kind = "two_properties"
+ 
+ [scroll-margin]
+-engine = "gecko"
+ sub_properties = ["scroll-margin-top", "scroll-margin-right", "scroll-margin-bottom", "scroll-margin-left"]
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin"
+ kind = "four_sides"
+ 
+ [scroll-margin-block]
+-engine = "gecko"
+ sub_properties = ["scroll-margin-block-start", "scroll-margin-block-end"]
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-block"
+ kind = "two_properties"
+ 
+ [scroll-margin-inline]
+-engine = "gecko"
+ sub_properties = ["scroll-margin-inline-start", "scroll-margin-inline-end"]
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-inline"
+ kind = "two_properties"
+@@ -55,19 +52,16 @@ rule_types_allowed = ["style", "keyframe", "page", "position-try"]
+ kind = "two_properties"
+ 
+ [scroll-padding]
+-engine = "gecko"
+ sub_properties = ["scroll-padding-top", "scroll-padding-right", "scroll-padding-bottom", "scroll-padding-left"]
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding"
+ kind = "four_sides"
+ 
+ [scroll-padding-block]
+-engine = "gecko"
+ sub_properties = ["scroll-padding-block-start", "scroll-padding-block-end"]
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-block"
+ kind = "two_properties"
+ 
+ [scroll-padding-inline]
+-engine = "gecko"
+ sub_properties = ["scroll-padding-inline-start", "scroll-padding-inline-end"]
+ spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-inline"
+ kind = "two_properties"
+@@ -203,13 +197,11 @@ spec="https://drafts.csswg.org/css-overflow/#propdef-overflow"
+ kind = "two_properties"
+ 
+ [overscroll-behavior]
+-servo_pref = "layout.css.overscroll-behavior.enabled"
+ sub_properties = ["overscroll-behavior-x", "overscroll-behavior-y"]
+ spec = "https://wicg.github.io/overscroll-behavior/#overscroll-behavior-properties"
+ kind = "two_properties"
+ 
+ [container]
+-engine = "gecko"
+ sub_properties = ["container-name", "container-type"]
+ spec = "https://drafts.csswg.org/css-contain-3/#container-shorthand"
+ 
+@@ -556,7 +548,6 @@ spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke"
+ derive_serialize = true
+ 
+ [-webkit-line-clamp]
+-engine = "gecko"
+ flags = "IS_LEGACY_SHORTHAND ALLOWS_DISABLED_SUBPROPERTIES"
+ sub_properties = ["line-clamp"]
+ spec = "https://drafts.csswg.org/css-overflow-4/#webkit-line-clamp"
+diff --git a/selector_parser.rs b/selector_parser.rs
+index eacb0ed96b59a2985cf843048df94339e315fe4c..5f88915a0a2a420d4aeaf30fba77b9a4d1c50aec 100644
+--- a/selector_parser.rs
++++ b/selector_parser.rs
+@@ -213,7 +213,7 @@ impl<T> PerPseudoElementMap<T> {
+ /// Values for the :dir() pseudo class
+ ///
+ /// "ltr" and "rtl" values are normalized to lowercase.
+-#[derive(Clone, Debug, Eq, MallocSizeOf, PartialEq, ToShmem)]
++#[derive(Clone, Debug, Eq, MallocSizeOf, PartialEq, ToShmem, Hash)]
+ pub struct Direction(pub Atom);
+ 
+ /// Horizontal values for the :dir() pseudo class
+diff --git a/servo/mod.rs b/servo/mod.rs
+index 173cad72f32234831436d8d19f6370593915975a..c81d98b1eee6d09653c7584ef9b6769bd62fbe9a 100644
+--- a/servo/mod.rs
++++ b/servo/mod.rs
+@@ -11,6 +11,8 @@ pub mod animation;
+ pub mod attr;
+ mod encoding_support;
+ pub mod media_features;
++#[allow(unsafe_code)]
++pub mod relative_selectors;
+ pub mod restyle_damage;
+ pub mod selector_parser;
+ mod shadow_parts;
+diff --git a/servo/relative_selectors.rs b/servo/relative_selectors.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9f4f2d63bbbc8a46225658ce2a323e37b020cb77
+--- /dev/null
++++ b/servo/relative_selectors.rs
+@@ -0,0 +1,271 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Invalidation of the styles that depend on relative selectors, which means `:has()`.
++//!
++//! Relative selectors make the style of an element depend on its descendants and on its later
++//! siblings, so these changes are not found by the normal invalidation. Every function here
++//! returns whether any element has to be styled again.
++
++use crate::context::QuirksMode;
++use crate::dom::TElement;
++use crate::invalidation::element::element_wrapper::{ElementSnapshot, Snapshots};
++use crate::invalidation::element::invalidator::{InvalidationResult, SiblingTraversalMap};
++use crate::invalidation::element::relative_selector::{
++    DomMutationOperation, RelativeSelectorInvalidator,
++};
++use crate::selector_parser::SnapshotMap;
++use crate::stylist::Stylist;
++use crate::Atom;
++use dom::ElementState;
++use selectors::attr::CaseSensitivity;
++use selectors::matching::ElementSelectorFlags;
++use smallvec::SmallVec;
++use std::cell::Cell;
++
++thread_local! {
++    /// Whether the invalidation in progress has found any element to style again.
++    static INVALIDATED: Cell<bool> = const { Cell::new(false) };
++}
++
++fn invalidated<E: TElement>(element: E, result: &InvalidationResult) {
++    if !result.has_invalidated_self()
++        && !result.has_invalidated_descendants()
++        && !result.has_invalidated_siblings()
++    {
++        return;
++    }
++    INVALIDATED.set(true);
++    // Make sure that the next traversal reaches the element.
++    if result.has_invalidated_descendants() {
++        unsafe { element.set_dirty_descendants() };
++    }
++    let mut parent = element.traversal_parent();
++    while let Some(ancestor) = parent {
++        unsafe { ancestor.set_dirty_descendants() };
++        parent = ancestor.traversal_parent();
++    }
++}
++
++/// Process the changes of the attributes and of the state of an element.
++pub fn invalidate_for_snapshot<E: TElement>(
++    stylist: &Stylist,
++    quirks_mode: QuirksMode,
++    element: E,
++    snapshots: &SnapshotMap,
++) -> bool {
++    let Some(snapshot) = snapshots.get(&element) else {
++        return false;
++    };
++    if element.relative_selector_search_direction().is_empty() {
++        // No relative selector has ever looked at this element.
++        return false;
++    }
++
++    let old_id = snapshot.id_attr();
++    let id_changed = snapshot.id_changed() && old_id != element.id();
++    let mut changed_classes = SmallVec::<[_; 8]>::new();
++    if snapshot.class_changed() {
++        element.each_class(|class| {
++            if !snapshot.has_class(class, CaseSensitivity::CaseSensitive) {
++                changed_classes.push(class.clone());
++            }
++        });
++        snapshot.each_class(|class| {
++            if !element.has_class(class, CaseSensitivity::CaseSensitive) {
++                changed_classes.push(class.clone());
++            }
++        });
++    }
++    let changed_states = snapshot
++        .state()
++        .map_or(ElementState::empty(), |state| state ^ element.state());
++    if !id_changed
++        && changed_classes.is_empty()
++        && changed_states.is_empty()
++        && snapshot.changed_attrs.is_empty()
++    {
++        return false;
++    }
++
++    INVALIDATED.set(false);
++    let snapshots = Snapshots::new(snapshots);
++    RelativeSelectorInvalidator {
++        element,
++        quirks_mode,
++        snapshots: Some(&snapshots),
++        invalidated,
++        sibling_traversal_map: SiblingTraversalMap::default(),
++    }
++    .invalidate_relative_selectors_for_this(
++        stylist,
++        |element, scope, data, quirks_mode, collector| {
++            let map = data.relative_selector_invalidation_map();
++            if id_changed {
++                for id in old_id.into_iter().chain(element.id()) {
++                    for dependency in map.id_to_selector.get(id, quirks_mode).into_iter().flatten() {
++                        collector.add_dependency(dependency, *element, scope);
++                    }
++                }
++            }
++            for class in &changed_classes {
++                for dependency in map
++                    .class_to_selector
++                    .get(class, quirks_mode)
++                    .into_iter()
++                    .flatten()
++                {
++                    collector.add_dependency(dependency, *element, scope);
++                }
++            }
++            for name in &snapshot.changed_attrs {
++                for dependency in map
++                    .other_attribute_affecting_selectors
++                    .get(name)
++                    .into_iter()
++                    .flatten()
++                {
++                    collector.add_dependency(dependency, *element, scope);
++                }
++            }
++            if !changed_states.is_empty() {
++                let mut additional_classes = SmallVec::<[Atom; 8]>::new();
++                if snapshot.class_changed() {
++                    snapshot.each_class(|class| additional_classes.push(class.0.clone()));
++                }
++                map.state_affecting_selectors.lookup_with_additional(
++                    *element,
++                    quirks_mode,
++                    old_id.filter(|_| id_changed),
++                    &additional_classes,
++                    changed_states,
++                    |dependency| {
++                        if dependency.state.intersects(changed_states) {
++                            collector.add_dependency(&dependency.dep, *element, scope);
++                        }
++                        true
++                    },
++                );
++            }
++        },
++    );
++    INVALIDATED.get()
++}
++
++/// The directions in which relative selectors have to look for an element that is a child of
++/// `parent` and comes after `previous_sibling`.
++fn inherited_search_direction<E: TElement>(
++    parent: Option<E>,
++    previous_sibling: Option<E>,
++) -> ElementSelectorFlags {
++    let from_parent = parent.map_or(ElementSelectorFlags::empty(), |parent| {
++        parent
++            .relative_selector_search_direction()
++            .intersection(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR)
++    });
++    let from_sibling = previous_sibling.map_or(ElementSelectorFlags::empty(), |sibling| {
++        sibling
++            .relative_selector_search_direction()
++            .intersection(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING)
++    });
++    from_parent | from_sibling
++}
++
++fn invalidate_for_mutation<E: TElement>(
++    stylist: &Stylist,
++    quirks_mode: QuirksMode,
++    element: E,
++    inherited_search_direction: ElementSelectorFlags,
++    operation: DomMutationOperation,
++) -> bool {
++    let previous_sibling = element.prev_sibling_element();
++    let next_sibling = element.next_sibling_element();
++    INVALIDATED.set(false);
++
++    // The siblings of the element are next to each other only when it is not between them.
++    if let (Some(previous_sibling), Some(next_sibling)) = (previous_sibling, next_sibling) {
++        for (sibling, before, after, operation) in [
++            (
++                previous_sibling,
++                previous_sibling.prev_sibling_element(),
++                Some(next_sibling),
++                DomMutationOperation::SideEffectPrevSibling,
++            ),
++            (
++                next_sibling,
++                Some(previous_sibling),
++                next_sibling.next_sibling_element(),
++                DomMutationOperation::SideEffectNextSibling,
++            ),
++        ] {
++            RelativeSelectorInvalidator {
++                element: sibling,
++                quirks_mode,
++                snapshots: None,
++                invalidated,
++                sibling_traversal_map: SiblingTraversalMap::new(sibling, before, after),
++            }
++            .invalidate_relative_selectors_for_dom_mutation(
++                /* subtree = */ false,
++                stylist,
++                ElementSelectorFlags::empty(),
++                operation,
++            );
++        }
++    }
++
++    RelativeSelectorInvalidator {
++        element,
++        quirks_mode,
++        snapshots: None,
++        invalidated,
++        sibling_traversal_map: SiblingTraversalMap::default(),
++    }
++    .invalidate_relative_selectors_for_dom_mutation(
++        /* subtree = */ true,
++        stylist,
++        inherited_search_direction,
++        operation,
++    );
++    INVALIDATED.get()
++}
++
++/// Process the insertion of an element, once it is in the tree.
++pub fn invalidate_for_insertion<E: TElement>(
++    stylist: &Stylist,
++    quirks_mode: QuirksMode,
++    element: E,
++) -> bool {
++    let direction =
++        inherited_search_direction(element.parent_element(), element.prev_sibling_element());
++    if direction.is_empty() {
++        return false;
++    }
++    let operation = if element.next_sibling_element().is_none() {
++        DomMutationOperation::Append
++    } else {
++        DomMutationOperation::Insert
++    };
++    invalidate_for_mutation(stylist, quirks_mode, element, direction, operation)
++}
++
++/// Process the removal of an element, while it is still in the tree.
++pub fn invalidate_for_removal<E: TElement>(
++    stylist: &Stylist,
++    quirks_mode: QuirksMode,
++    element: E,
++) -> bool {
++    if inherited_search_direction(element.parent_element(), element.prev_sibling_element())
++        .is_empty()
++    {
++        return false;
++    }
++    invalidate_for_mutation(
++        stylist,
++        quirks_mode,
++        element,
++        ElementSelectorFlags::empty(),
++        DomMutationOperation::Remove,
++    )
++}
+diff --git a/servo/selector_parser.rs b/servo/selector_parser.rs
+index 2c1ed97524dbcf437225f58aa1d8eeee0a5619e8..5e96e704492ff0bd59892ae4ffa94eaf395d7350 100644
+--- a/servo/selector_parser.rs
++++ b/servo/selector_parser.rs
+@@ -16,7 +16,8 @@ use crate::invalidation::element::element_wrapper::ElementSnapshot;
+ use crate::properties::longhands::display::computed_value::T as Display;
+ use crate::properties::{ComputedValues, PropertyFlags};
+ use crate::selector_parser::AttrValue as SelectorAttrValue;
+-use crate::selector_parser::{PseudoElementCascadeType, SelectorParser};
++use crate::selector_parser::{Direction, PseudoElementCascadeType, SelectorParser};
++use crate::str::starts_with_ignore_ascii_case;
+ use crate::values::{AtomIdent, AtomString};
+ use crate::{Atom, CaseSensitivityExt, LocalName, Namespace, Prefix};
+ use cssparser::{Parser as CssParser, ToCss, match_ignore_ascii_case, serialize_identifier};
+@@ -62,6 +63,13 @@ pub enum PseudoElement {
+     SliderTrack,
+     MozProgressBar,
+ 
++    /// A pseudo-element of WebKit that does not exist here. The rules that use it are valid,
++    /// as other browsers do, but they never match anything.
++    UnknownWebkit,
++
++    /// The scrollbars of an element. This is only used to find out if they are hidden.
++    WebkitScrollbar,
++
+     // Private, Servo-specific implemented pseudos. Only matchable in UA sheet.
+     ServoTextControlInnerContainer,
+     ServoTextControlInnerEditor,
+@@ -100,6 +108,8 @@ impl ToCss for PseudoElement {
+             SliderTrack => "::slider-track",
+             SliderThumb => "::slider-thumb",
+             MozProgressBar => "::-moz-progress-bar",
++            UnknownWebkit => "::-webkit-unknown",
++            WebkitScrollbar => "::-webkit-scrollbar",
+             ServoTextControlInnerContainer => "::-servo-text-control-inner-container",
+             ServoTextControlInnerEditor => "::-servo-text-control-inner-editor",
+             ServoAnonymousBox => "::-servo-anonymous-box",
+@@ -159,7 +169,7 @@ impl PseudoElement {
+     /// Whether this is an unknown ::-webkit- pseudo-element.
+     #[inline]
+     pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
+-        false
++        *self == PseudoElement::UnknownWebkit
+     }
+ 
+     /// Whether this pseudo-element is the ::marker pseudo.
+@@ -260,6 +270,8 @@ impl PseudoElement {
+             | PseudoElement::SliderThumb
+             | PseudoElement::SliderTrack
+             | PseudoElement::MozProgressBar
++            | PseudoElement::UnknownWebkit
++            | PseudoElement::WebkitScrollbar
+             | PseudoElement::ServoTextControlInnerContainer
+             | PseudoElement::ServoTextControlInnerEditor => PseudoElementCascadeType::Lazy,
+             PseudoElement::ServoAnonymousBox
+@@ -375,6 +387,8 @@ pub enum NonTSPseudoClass {
+     Checked,
+     /// The :state` pseudo-class.
+     CustomState(CustomState),
++    /// The :dir pseudo-class.
++    Dir(Direction),
+     Default,
+     Defined,
+     Disabled,
+@@ -447,6 +461,11 @@ impl ToCss for NonTSPseudoClass {
+             Self::AnyLink => ":any-link",
+             Self::Autofill => ":autofill",
+             Self::Checked => ":checked",
++            Self::Dir(ref direction) => {
++                dest.write_str(":dir(")?;
++                style_traits::ToCss::to_css(direction, &mut style_traits::CssWriter::new(dest))?;
++                return dest.write_char(')');
++            },
+             Self::CustomState(ref state) => {
+                 dest.write_str(":state(")?;
+                 state.0.to_css(dest)?;
+@@ -531,7 +550,7 @@ impl NonTSPseudoClass {
+             Self::UserValid => ElementState::USER_VALID,
+             Self::Valid => ElementState::VALID,
+             Self::Visited => ElementState::VISITED,
+-            Self::CustomState(_) | Self::Lang(_) | Self::ServoNonZeroBorder => {
++            Self::CustomState(_) | Self::Dir(_) | Self::Lang(_) | Self::ServoNonZeroBorder => {
+                 ElementState::empty()
+             },
+         }
+@@ -693,6 +712,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+             "lang" if !after_part => {
+                 NonTSPseudoClass::Lang(parser.expect_ident_or_string()?.as_ref().into())
+             },
++            "dir" if !after_part => NonTSPseudoClass::Dir(Direction::parse(parser)?),
+             "state" => {
+                 let result = AtomIdent::from(parser.expect_ident()?.as_ref());
+                 NonTSPseudoClass::CustomState(CustomState(result))
+@@ -733,6 +753,13 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+             "slider-thumb" => SliderThumb,
+             "slider-track" => SliderTrack,
+             "-moz-progress-bar" => MozProgressBar,
++            // The names that WebKit and Chromium use, which many pages need.
++            "-webkit-input-placeholder" => Placeholder,
++            "-webkit-file-upload-button" => FileSelectorButton,
++            "-webkit-slider-thumb" => SliderThumb,
++            "-webkit-slider-runnable-track" => SliderTrack,
++            "-webkit-progress-value" => MozProgressBar,
++            "-webkit-scrollbar" => WebkitScrollbar,
+             "-servo-anonymous-box" => {
+                 if !self.in_user_agent_stylesheet() {
+                     return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
+@@ -769,7 +796,13 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
+                 }
+                 ServoTableWrapper
+             },
+-            _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
++            // <https://drafts.csswg.org/selectors/#compat>
++            _ => {
++                if !starts_with_ignore_ascii_case(name, "-webkit-") {
++                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
++                }
++                UnknownWebkit
++            }
+ 
+         };
+ 
+diff --git a/style_adjuster.rs b/style_adjuster.rs
+index 9aa2eee2db40e928edaba099aebcbad12ca872d9..93ee8d630d7262540a73f5663931a101feff5310 100644
+--- a/style_adjuster.rs
++++ b/style_adjuster.rs
+@@ -159,7 +159,6 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
+     /// This makes the element not be a flex container, with all that it
+     /// implies, but it should be safe. It matches blink, see
+     /// https://bugzilla.mozilla.org/show_bug.cgi?id=1786147#c10
+-    #[cfg(feature = "gecko")]
+     fn adjust_for_webkit_line_clamp(&mut self) {
+         use crate::properties::longhands::_moz_box_orient::computed_value::T as BoxOrient;
+         use crate::values::specified::box_::{DisplayInside, DisplayOutside};
+@@ -171,7 +170,7 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
+ 
+         let disp = *box_style.get_display();
+         if disp.inside() != DisplayInside::WebkitBox
+-            || *self.style.get_xul().get__moz_box_orient() != BoxOrient::Vertical
++            || *self.style.get_box().get__moz_box_orient() != BoxOrient::Vertical
+         {
+             return;
+         }
+@@ -1073,7 +1072,6 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
+         }
+         self.adjust_for_top_layer();
+         self.blockify_if_necessary(layout_parent_style, element);
+-        #[cfg(feature = "gecko")]
+         self.adjust_for_webkit_line_clamp();
+         self.adjust_for_position();
+         self.adjust_for_overflow();
+diff --git a/stylesheets/container_rule.rs b/stylesheets/container_rule.rs
+index 7e5f71276fa4e0f01e0767b047d8b4b9dfb369f4..d08f1a142f952f12ddc514726da45ffd12c73d1b 100644
+--- a/stylesheets/container_rule.rs
++++ b/stylesheets/container_rule.rs
+@@ -143,8 +143,10 @@ impl ContainerAttributeDependencyKind {
+ #[derive(Debug, ToShmem, ToCss)]
+ pub struct ContainerCondition {
+     #[css(skip_if = "ContainerName::is_none")]
+-    name: ContainerName,
+-    condition: Option<QueryCondition>,
++    /// The name of the container, if any.
++    pub name: ContainerName,
++    /// What has to match, unless there is only a name.
++    pub condition: Option<QueryCondition>,
+     #[css(skip)]
+     flags: FeatureFlags,
+     #[css(skip)]
+diff --git a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
+index f662718066cb085774425a55061875c647a63056..36e841443d9b52cbe9c8d36a64e3afb67216a2de 100644
+--- a/stylesheets/rule_parser.rs
++++ b/stylesheets/rule_parser.rs
+@@ -282,7 +282,7 @@ impl AtRuleType {
+             "counter-style" if cfg!(feature = "gecko") => Self::CounterStyle,
+             "media" => Self::Media,
+             "custom-media" if crate::pref!("layout.css.custom-media.enabled") => Self::CustomMedia,
+-            "container" if cfg!(feature = "gecko") => Self::Container,
++            "container" => Self::Container,
+             "supports" => Self::Supports,
+             "keyframes" => Self::Keyframes(None),
+             "-webkit-keyframes" => Self::Keyframes(Some(VendorPrefix::WebKit)),
+diff --git a/values/specified/box.rs b/values/specified/box.rs
+index 49e6e77ba4be9f878cf6a0dd0dec4f0181bb587c..5bc91f19273fe841bd54e5739c82db7423de433c 100644
+--- a/values/specified/box.rs
++++ b/values/specified/box.rs
+@@ -927,8 +927,10 @@ pub enum ScrollSnapStrictness {
+ #[repr(C)]
+ #[typed(todo_derive_fields)]
+ pub struct ScrollSnapType {
+-    axis: ScrollSnapAxis,
+-    strictness: ScrollSnapStrictness,
++    /// The axes that are snapped.
++    pub axis: ScrollSnapAxis,
++    /// How strictly the snap positions are enforced.
++    pub strictness: ScrollSnapStrictness,
+ }
+ 
+ impl ScrollSnapType {
+@@ -1021,8 +1023,10 @@ pub enum ScrollSnapAlignKeyword {
+ #[repr(C)]
+ #[typed(todo_derive_fields)]
+ pub struct ScrollSnapAlign {
+-    block: ScrollSnapAlignKeyword,
+-    inline: ScrollSnapAlignKeyword,
++    /// The alignment in the block axis.
++    pub block: ScrollSnapAlignKeyword,
++    /// The alignment in the inline axis.
++    pub inline: ScrollSnapAlignKeyword,
+ }
+ 
+ impl ScrollSnapAlign {
+diff --git a/values/specified/color.rs b/values/specified/color.rs
+index 4600f347ad15aa880b5a810342418ddbb542e811..787c5fa160956b94d4bcaddd84eceb4828f6d808 100644
+--- a/values/specified/color.rs
++++ b/values/specified/color.rs
+@@ -267,7 +267,6 @@ pub enum SystemColor {
+     Window,
+     Windowframe,
+     Windowtext,
+-    #[parse(aliases = "-moz-default-color")]
+     Canvastext,
+     #[parse(aliases = "-moz-default-background-color")]
+     Canvas,
+@@ -514,6 +513,10 @@ pub enum SystemColor {
+     Menutext,
+     Windowtext,
+     Inactivecaptiontext,
++
++    // The color of the focus ring, which many pages use with this name.
++    #[css(keyword = "-webkit-focus-ring-color")]
++    WebkitFocusRingColor,
+ }
+ 
+ #[cfg(feature = "servo")]
+diff --git a/values/specified/length.rs b/values/specified/length.rs
+index cd5f2e841c52bf2d985b75648d22498d29c3d561..755d5a1c8f4140e9a6bc96216653df9d3702d607 100644
+--- a/values/specified/length.rs
++++ b/values/specified/length.rs
+@@ -188,12 +188,12 @@ impl LengthUnit {
+             "dvi" if !in_page_rule => Self::Dvi,
+             // Container query lengths. Inherit the limitation from viewport units since
+             // we may fall back to them.
+-            "cqw" if !in_page_rule && cfg!(feature = "gecko") => Self::Cqw,
+-            "cqh" if !in_page_rule && cfg!(feature = "gecko") => Self::Cqh,
+-            "cqi" if !in_page_rule && cfg!(feature = "gecko") => Self::Cqi,
+-            "cqb" if !in_page_rule && cfg!(feature = "gecko") => Self::Cqb,
+-            "cqmin" if !in_page_rule && cfg!(feature = "gecko") => Self::Cqmin,
+-            "cqmax" if !in_page_rule && cfg!(feature = "gecko") => Self::Cqmax,
++            "cqw" if !in_page_rule => Self::Cqw,
++            "cqh" if !in_page_rule => Self::Cqh,
++            "cqi" if !in_page_rule => Self::Cqi,
++            "cqb" if !in_page_rule => Self::Cqb,
++            "cqmin" if !in_page_rule => Self::Cqmin,
++            "cqmax" if !in_page_rule => Self::Cqmax,
+             _ => return Err(()),
+         })
+     }
+diff --git a/values/specified/ui.rs b/values/specified/ui.rs
+index 6c403378f2c3e26d842273ef513d0c07b2d2ba48..0e2581d27186d90fb76349ca4c8db5f8c138f71b 100644
+--- a/values/specified/ui.rs
++++ b/values/specified/ui.rs
+@@ -252,7 +252,8 @@ pub enum MozTheme {
+ }
+ 
+ fn svg_pointer_events_enabled(_: &ParserContext) -> bool {
+-    crate::pref!("layout.css.svg-properties.enabled", gecko = true)
++    // Most pages use `all` as a synonym of `auto`, even if there is not any SVG.
++    cfg!(feature = "servo") || crate::pref!("layout.css.svg-properties.enabled", gecko = true)
+ }
+ 
+ /// The pointer-events property

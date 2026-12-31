@@ -1,11 +1,11 @@
-a86e46578bcb09e9f27f2adbabce98f2628d1598e7526befe5eadb97680a2f46642936310d0eb9eda4d29c93a31a3796b1a00f5e8d3672905db5f69977069000
-version = 0.8.0
-serie = 1798589126
-fecha = 2026-12-30
-lista = 8777d0856613ec2b7c0d5ad103545da44c90d7877e744820bac154cabb36c6ca
-tam = 660439548
-nota1 = Wifi e internet corregidos
-nota2 = Pantalla de encendido y de apagado, sin texto del kernel
-nota3 = Un solo menú y tamaño de 100 a 200 %
-nota4 = Menos consumo con batería; cambios en sonido, cámara y Bluetooth
-nota5 = Archivos en columnas
+2a5d04430f2a87841492759fcae212ce91cc282504daad3638f2398c8dd2399196cb40be2720a86163ad50edb63e518e4055630d4d589ebc20422b4aa787ad0b
+version = 0.8.10
+serie = 1798676862
+fecha = 2026-12-31
+lista = 08ef39e2e759584226e1a391c0cc3a6ad02c5e271f4ee17f734555a562a03555
+tam = 1198861448
+nota1 = Navegador para todas las webs, también YouTube, y webs en oscuro
+nota2 = Documentos, Hojas y PDF; correo y calendario; contraseñas
+nota3 = Seguridad: antivirus, cortafuegos y pendrives
+nota4 = Varios monitores, impresoras y tienda nueva
+nota5 = Encendido más rápido y sin parpadeos
