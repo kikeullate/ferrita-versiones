@@ -1,17 +1,8 @@
-f61a20dfc697455c5d556a3d6886acacc62a2119f8fa684ce4ab509f44d9d7d7fdd1d9e8b42dc01a2e2b024effde5ea0dab14ccc2b3ac9aa752c83b9c008420f
-version = 0.8.16
-serie = 1798748296
-fecha = 2026-12-31
-lista = 847fe15191c5afb016fc7ea048621017a04c904e30932de4157cd62858fb8f23
-tam = 1235060315
-nota1 = Red por cable: si la tarjeta no ve el cable o el router no contesta, Ferrita la reinicia sola hasta que conecta
-nota2 = Ya no se queda sin red al cabo de un rato, y las claves del wifi se guardan
-nota3 = Ajustes se conecta con la clave guardada, sin pedirla otra vez
-nota4 = Cada conexión dice qué es: adaptador de cable, adaptador de cable de 10G o adaptador wifi
-nota5 = Prueba de velocidad de cada conexión, en Ajustes, Red
-nota6 = Sonido por el monitor: se oye por HDMI y DisplayPort, y Ferrita elige sola la salida que tiene algo conectado
-nota7 = Los auriculares de clavija se notan al enchufarlos
-nota8 = Menú de encendido nítido, con la resolución de tu monitor
-nota9 = El navegador carga antes las páginas cuando la conexión es mala
-nota10 = Los enlaces de la página de inicio del navegador se cambian a tu gusto
-nota11 = Firefox y otros programas usan la letra que toca, en vez de una de máquina de escribir
+5286443fcf7d1045a22cca7c85e94755501bdd86666681b8c880dba17204cd51c02b64e2821569cd70e8a3384f61bb9f6c05c387a10440b5429be69cce9d7b08
+version = 0.8.17
+serie = 1798761813
+fecha = 2027-01-01
+lista = f16ac3529dddcec7dff2108406ad837a720f794eeabdc6357c08e74cf51ea483
+tam = 1235063899
+nota1 = Arreglado el menú de encendido de la 0.8.16, que en algunos equipos se cerraba y apagaba el ordenador al elegir sistema
+nota2 = Si el menú de encendido falla, se abre en letras en vez de apagar el equipo
