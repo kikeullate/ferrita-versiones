@@ -1,16 +1,16 @@
-b5c8ab7f9113f03d7773597dc26df205494a986b144c9de82a7b0a3ed9afe3e42cbfb6952bf248d9b210281ab5a20dae8fea79ffa1d76794c284274129186502
-version = 0.8.19
-serie = 1798819925
+87a4e6396c2aaaaea5d7c8072f1dbd3ec4ca6a834f66271aabc7c4e49ed1cea3b2b8486a2ac738987449ce179c6bc6609c21840ec6014fe088a7d2dd312f6007
+version = 0.8.20
+serie = 1798845421
 fecha = 2027-01-01
-lista = 6afb0787d6b2e38081396c53539f4e296e2f85ff349b7e20043525913206545b
-tam = 1306597776
-nota1 = Mis equipos: con una cuenta tuya, tus equipos con Ferrita se ven entre ellos y se manejan desde cualquiera
-nota2 = Las contraseñas guardadas van siempre cifradas, y los demás programas no llegan a tus claves
-nota3 = Navegador: ventana privada, aviso de ventanas que se abren solas y borrado completo de datos
-nota4 = Los paquetes de Arch se comprueban con su firma antes de instalarse
-nota5 = Discos en RAID: los de Intel y los de Linux se reconocen solos, y avisa si falla uno
-nota6 = Monitor, pestaña Equipo: placa, memoria, discos, temperaturas y arranque, como en una BIOS
-nota7 = Wifi: se puede entrar en redes ocultas
-nota8 = Papelera: restaurar y vaciar
-nota9 = PDF: tapar datos para siempre
-nota10 = Varias Ferritas pueden compartir la misma partición de arranque
+lista = 24c55905a715dd9f160c8115e48f3dd0ceb5575015cf93e254c7c747948332d5
+tam = 1316923796
+nota1 = Dictado: vuelve a escribir en cualquier programa
+nota2 = Terminal: Ctrl+C y Ctrl+V copian y pegan, y menú del botón derecho también en los campos de texto
+nota3 = Navegador: cambiar la calidad de un vídeo ya no lo deja cargando
+nota4 = Trackpad: el desplazamiento sigue un poco al soltar, también en las aplicaciones
+nota5 = Red: con el cable puesto se usa el cable, la wifi elige el mejor punto y deja el wifi 7 si va mal
+nota6 = Menú y Ajustes ordenados: cada cosa en un solo sitio, con buscador
+nota7 = Antivirus: menos falsas alarmas, y Yunque puede mirar qué ha pasado
+nota8 = Cine: se puede cambiar de escritorio y volver
+nota9 = Instalador: internet antes de instalar, y discos y particiones más claros
+nota10 = Bloqueo: entrar con la huella, si el lector es compatible
