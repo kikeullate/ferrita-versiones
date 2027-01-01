@@ -1,19 +1,29 @@
---- a/drivers/bluetooth/btintel_pcie.c	2026-12-29 23:09:45.378704491 +0000
-+++ b/drivers/bluetooth/btintel_pcie.c	2026-12-29 23:10:01.915083258 +0000
-@@ -293,6 +293,12 @@
+--- a/drivers/bluetooth/btintel_pcie.c	2026-12-31 21:34:08.168074607 +0000
++++ b/drivers/bluetooth/btintel_pcie.c	2026-12-31 21:34:08.187858561 +0000
+@@ -287,12 +287,21 @@
+ 
+ static inline void btintel_pcie_dump_debug_registers(struct hci_dev *hdev)
+ {
+-	struct btintel_pcie_data *data = hci_get_drvdata(hdev);
++	struct btintel_pcie_data *data;
+ 	u16 cr_hia, cr_tia;
+ 	u32 reg, mbox_reg;
  	struct sk_buff *skb;
  	u8 buf[80];
  
 +	/* The controller can report an error before the hdev exists, while
 +	 * probe is still waiting for the ROM: there is nobody to send this to.
++	 * Check it before reading anything through hdev.
 +	 */
 +	if (!hdev)
 +		return;
 +
++	data = hci_get_drvdata(hdev);
++
  	skb = alloc_skb(1024, GFP_ATOMIC);
  	if (!skb)
  		return;
-@@ -3344,7 +3350,7 @@
+@@ -3344,7 +3353,7 @@
  static int btintel_pcie_probe(struct pci_dev *pdev,
  			      const struct pci_device_id *ent)
  {
@@ -22,7 +32,7 @@
  	struct btintel_pcie_data *data;
  
  	if (!pdev)
-@@ -3401,7 +3407,17 @@
+@@ -3401,7 +3410,17 @@
  	if (err)
  		goto exit_error;
  

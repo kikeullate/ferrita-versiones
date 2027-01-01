@@ -30,6 +30,8 @@ fn del_servidor(c: &str) -> Option<String> {
 fn extension(tipo: &str) -> Option<&'static str> {
     Some(match tipo.split(';').next()?.trim().to_ascii_lowercase().as_str() { "application/pdf" => "pdf", "application/zip" => "zip", "application/gzip" | "application/x-gzip" => "gz", "application/json" => "json", "application/epub+zip" => "epub", "text/plain" => "txt", "text/html" => "html", "text/csv" => "csv", "text/calendar" => "ics", "image/png" => "png", "image/jpeg" => "jpg", "image/gif" => "gif", "image/webp" => "webp", "image/svg+xml" => "svg", "video/mp4" => "mp4", "video/webm" => "webm", "audio/mpeg" => "mp3", "audio/ogg" => "ogg", "application/x-bittorrent" => "torrent", "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx", "application/msword" => "doc", "application/vnd.ms-excel" => "xls", _ => return None })
 }
+/// El mismo nombre con un número detrás: `a (1).txt`. El 0 es el nombre tal cual.
+fn numerado(r: &Path, i: usize) -> PathBuf { if i == 0 { return r.into() } r.with_file_name(format!("{} ({i}){}", r.file_stem().unwrap_or_default().to_string_lossy(), r.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default())) }
 /// Un nombre de fichero que no puede salirse de la carpeta ni quedar escondido.
 pub fn nombre(servidor: Option<&str>, pagina: Option<&str>, url: &url::Url, tipo: Option<&str>) -> String {
     let de_url = || if matches!(url.scheme(), "blob" | "data") { None } else { url.path_segments()?.next_back().filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(&hexa(s)).into_owned()) };
@@ -45,9 +47,8 @@ impl<I: PartialEq + Copy> Bajadas<I> {
     pub fn nueva(carpeta: PathBuf) -> Self { Self { carpeta, v: HashMap::new(), n: 0 } }
     pub fn empieza(&mut self, id: I, nombre: &str) -> Noticia {
         self.n += 1; let n = self.n; let _ = fs::create_dir_all(&self.carpeta);
-        let p = Path::new(nombre); let (a, e) = (p.file_stem().unwrap_or_default().to_string_lossy().into_owned(), p.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default());
         for i in 0..10000 {
-            let ruta = self.carpeta.join(if i == 0 { nombre.to_string() } else { format!("{a} ({i}){e}") }); if ruta.symlink_metadata().is_ok() { continue }
+            let ruta = numerado(&self.carpeta.join(nombre), i); if ruta.symlink_metadata().is_ok() { continue }
             let parte = PathBuf::from(format!("{}.parte", ruta.display()));
             match fs::File::options().write(true).create_new(true).open(&parte) {
                 Ok(f) => { self.v.insert(n, Bajada { n, id, f: Some(f), parte, ruta: ruta.clone(), bajado: 0, visto: Instant::now() }); return Noticia::Empieza(n, ruta) }
@@ -68,6 +69,8 @@ impl<I: PartialEq + Copy> Bajadas<I> {
     pub fn acaba(&mut self, id: I, bien: bool) -> Option<Noticia> {
         let n = self.cual(id)?.n; if !bien { self.quitar(n); return Some(Noticia::Falla(n, String::new())) }
         let mut b = self.v.remove(&n)?; let r = b.f.take().map_or(Ok(()), |f| f.sync_all());
+        // Mientras bajaba puede haber aparecido otro con ese nombre: no se pisa.
+        b.ruta = (0..10000).map(|i| numerado(&b.ruta, i)).find(|r| r.symlink_metadata().is_err()).unwrap_or(b.ruta);
         Some(match r.and_then(|()| fs::rename(&b.parte, &b.ruta)) { Ok(()) => Noticia::Acaba(n, b.ruta), Err(e) => { let _ = fs::remove_file(&b.parte); Noticia::Falla(n, e.to_string()) } })
     }
     /// Deja una descarga a medias y borra lo que llevara. Devuelve su identificador, para avisar al motor.
@@ -88,5 +91,7 @@ impl<I: PartialEq + Copy> Bajadas<I> {
     let d = std::env::temp_dir().join(format!("bajar-{}", std::process::id())); let mut b = Bajadas::nueva(d.clone());
     assert_eq!(b.empieza(7, "a.txt"), Noticia::Empieza(1, d.join("a.txt"))); assert_eq!(b.trozo(7, b"hola"), Ok(None)); assert_eq!(b.acaba(7, true), Some(Noticia::Acaba(1, d.join("a.txt"))));
     assert_eq!(b.empieza(8, "a.txt"), Noticia::Empieza(2, d.join("a (1).txt"))); assert_eq!(b.quitar(2), Some(8)); assert_eq!(b.acaba(8, true), None);
+    // Otro con el mismo nombre aparece mientras baja: se quedan los dos.
+    assert_eq!(b.empieza(9, "b.txt"), Noticia::Empieza(3, d.join("b.txt"))); fs::write(d.join("b.txt"), "mio").unwrap(); assert_eq!(b.acaba(9, true), Some(Noticia::Acaba(3, d.join("b (1).txt")))); assert_eq!(fs::read(d.join("b.txt")).unwrap(), b"mio"); for f in ["b.txt", "b (1).txt"] { fs::remove_file(d.join(f)).unwrap() }
     assert_eq!(fs::read(d.join("a.txt")).unwrap(), b"hola"); assert_eq!(fs::read_dir(&d).unwrap().count(), 1); fs::remove_dir_all(d).unwrap();
 }

@@ -135,7 +135,9 @@ impl Motor {
             "cerrar" => { self.atasco.acaba(id, false); let p = self.p.borrow_mut().remove(&id); drop(p) }
             "responde" => { let p = self.preguntas.borrow_mut().remove(&id); if let Some(p) = p { self.responder(p, &o[2..]) } }
             "nobajar" => { let i = self.bajadas.borrow_mut().quitar(id); if let (Some(i), Some(s)) = (i, &*self.servo.borrow()) { s.cancel_download(i) } }
-            "borrar" => { if let Some(s) = &*self.servo.borrow() { let d = s.site_data_manager(); d.clear_cookies(None); d.clear_offline_data(); } let _ = fs::remove_file(self.datos.join("media-devices-secret")); }
+            "borrar" => { if let Some(s) = &*self.servo.borrow() { let d = s.site_data_manager(); d.clear_cookies(None); d.clear_offline_data(); s.network_manager().clear_cache();
+                // Muchas webs guardan la sesión en `localStorage`, no en una cookie.
+                let q = StorageType::Local | StorageType::Session; let v: Vec<String> = d.site_data(q).iter().map(SiteData::name).collect(); d.clear_site_data(&v.iter().map(String::as_str).collect::<Vec<_>>(), q) } let _ = fs::remove_file(self.datos.join("media-devices-secret")); }
             "fin" => return false,
             // Solo para las pruebas: un fallo a propósito.
             "falla" if std::env::var_os("FERRITA_WEB_CONSOLA").is_some() => panic!("a propósito"),
@@ -304,7 +306,9 @@ fn main() {
     let bajadas = std::env::var_os("FERRITA_WEB_DESCARGAS").map(PathBuf::from).unwrap_or_else(|| casa.join("Descargas"));
     let (tx, rx) = channel(); let avisa = tx.clone();
     let latido = latido::Latido::nuevo(); let l2 = latido.clone(); let ritmo: Rc<dyn RefreshDriver> = Rc::new(latido);
-    let t2 = tx.clone(); std::thread::spawn(move || { for l in std::io::stdin().lock().lines() { let Ok(l) = l else { break }; if l == "pulso" { l2.pulso(); continue } if t2.send(Suceso::Orden(partir(&l))).is_err() { break } } let _ = t2.send(Suceso::Fin); });
+    let t2 = tx.clone(); std::thread::spawn(move || { for l in std::io::stdin().lock().lines() { let Ok(l) = l else { break }; if l == "pulso" { l2.pulso(); continue } if t2.send(Suceso::Orden(partir(&l))).is_err() { break } } let _ = t2.send(Suceso::Fin);
+        // La ventana se ha ido. Si el hilo principal está atascado no verá el aviso: sin esto, el motor se quedaría vivo para siempre.
+        std::thread::sleep(Duration::from_secs(10)); unsafe { libc::_exit(0) } });
     let tam = PhysicalSize::new(1024, 700);
     // La tarjeta gráfica si se puede; si no, el procesador.
     let gl: Rc<dyn RenderingContext> = match SoftwareRenderingContext::new_with_graphics_card(tam, Some(ritmo.clone())).or_else(|e| { eprintln!("motor-web: sin tarjeta gráfica ({e:?}), dibujo con el procesador"); SoftwareRenderingContext::new_with_refresh_driver(tam, ritmo) }) { Ok(g) => Rc::new(g), Err(e) => { di!("error", format!("{e:?}")); std::process::exit(1) } };

@@ -1,8 +1,16 @@
-5286443fcf7d1045a22cca7c85e94755501bdd86666681b8c880dba17204cd51c02b64e2821569cd70e8a3384f61bb9f6c05c387a10440b5429be69cce9d7b08
-version = 0.8.17
-serie = 1798761813
+6def3fedc7a0f7377db8bc22ce3a0c3822de65c7a7330a0c812b9b3bee211f6afd625bfc07fb329ab6f7fc98ac2f950528086f91553c75c4fc7282edd9485e02
+version = 0.8.18
+serie = 1798805370
 fecha = 2027-01-01
-lista = f16ac3529dddcec7dff2108406ad837a720f794eeabdc6357c08e74cf51ea483
-tam = 1235063899
-nota1 = Arreglado el menú de encendido de la 0.8.16, que en algunos equipos se cerraba y apagaba el ordenador al elegir sistema
-nota2 = Si el menú de encendido falla, se abre en letras en vez de apagar el equipo
+lista = 9f79d76bb25ed194fe3daab50325efc60709c3e60bf7d1afc595c4bc53689a5d
+tam = 1253356655
+nota1 = Revisión completa de Ferrita: unos 350 fallos corregidos, 67 de ellos graves
+nota2 = El menú de encendido ya no se cierra ni apaga el equipo al elegir sistema
+nota3 = La tienda enseña cómo va cada instalación, y si la conexión se corta sigue por donde iba
+nota4 = El navegador protege mejor lo copiado y tus archivos, y borra de verdad los datos de las webs
+nota5 = Más seguridad en contraseñas, paquetes, certificados, correo e informes
+nota6 = Funciona con más equipos: wifi Realtek, Thunderbolt con el equipo encendido, portátiles AMD, Surface y Steam Deck, entre otros
+nota7 = Ventanas: ya no quedan teclas ni botones pulsados al desenchufar, y se puede arrastrar en pantallas táctiles
+nota8 = Sonido: más tarjetas reconocidas, y vuelve enseguida tras suspender
+nota9 = Documentos, hojas, PDF, fotos y notas: no se pierde lo escrito ni se cierran con archivos dañados
+nota10 = Los errores se explican en castellano y dicen qué ha fallado

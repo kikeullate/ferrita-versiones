@@ -4,7 +4,8 @@
 #   ffmpeg.sh TALLER
 set -e -o pipefail
 V=9.1 SHA=0ac7c9b9806b58eda00a528dcba316a2f33d291d949438900efa811d04b051bd
-W=$1; t=$W/dl/ffmpeg-$V.tar.gz; mkdir -p $W/dl $W/web; [ -f $t ] || curl -sSfL --retry 3 https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/refs/tags/n$V -o $t
+# Si lo que hay bajado no es lo que se espera (una descarga cortada), se baja otra vez en lugar de pararse siempre en la suma.
+W=$1; t=$W/dl/ffmpeg-$V.tar.gz; mkdir -p $W/dl $W/web; [ "$(sha256sum $t 2>/dev/null | cut -d' ' -f1)" = $SHA ] || curl -sSfL --retry 3 https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/refs/tags/n$V -o $t
 [ "$(sha256sum $t | cut -d' ' -f1)" = $SHA ] || { echo "la suma de FFmpeg no coincide"; sha256sum $t; exit 1; }
 f=$W/web/fuente-ffmpeg; [ -d $f ] || { mkdir -p $f.n; tar -C $f.n --strip-components=1 -xf $t; mv $f.n $f; }
 D=h264,hevc,vp8,vp9,mpeg4,mjpeg,theora,flv,h263,mpeg1video,mpeg2video,aac,aac_latm,ac3,eac3,mp3,mp3float,mp2,opus,vorbis,flac,alac,pcm_s16le,pcm_s24le,pcm_f32le,pcm_mulaw,pcm_alaw

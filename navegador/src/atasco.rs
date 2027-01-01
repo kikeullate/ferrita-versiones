@@ -1,5 +1,5 @@
 //! Páginas que se quedan pensando. Si una lleva un rato sin que llegue nada, se apunta cómo está todo el motor, para saber
-//! después qué pasó sin que nadie tenga que teclear nada. No se guardan direcciones: solo el nombre del servidor.
+//! después qué pasó sin que nadie tenga que teclear nada. No se guardan direcciones ni nombres de servidores: el apunte va en los informes.
 use std::{collections::{BTreeMap, VecDeque}, fmt::Write, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 const PACIENCIA: Duration = Duration::from_secs(20);
@@ -18,8 +18,8 @@ impl Atasco {
             let v: Vec<(String, Duration, bool)> = a.p.lock().unwrap().values_mut().filter(|p| !p.dicho && p.desde.elapsed() > PACIENCIA).map(|p| { p.dicho = true; (p.sitio.clone(), p.desde.elapsed(), p.cabeza.is_some()) }).collect();
             if v.is_empty() && (!quieto || fijo) { fijo = quieto; continue } fijo = quieto;
             let mut t = String::new(); let _ = writeln!(t, "hora: {}", SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()));
-            for (s, d, c) in &v { let _ = writeln!(t, "{}: {s}, {} s", if *c { "página a medias" } else { "página sin respuesta" }, d.as_secs()); } red(&mut t); let _ = writeln!(t, "hilo principal: {} desde hace {parado} ms", if a.ocupado.load(Relaxed) == 1 { "trabajando" } else { "esperando" });
-            for (h, e, d) in servo::waiting_requests(Duration::from_secs(5)).into_iter().take(60) { let _ = writeln!(t, "petición: {h}, espera a: {e}, {} s", d.as_secs()); }
+            let mut ya = vec![]; for (s, d, c) in &v { let _ = writeln!(t, "{}: {}, {} s", if *c { "página a medias" } else { "página sin respuesta" }, apodo(&mut ya, s), d.as_secs()); } red(&mut t); let _ = writeln!(t, "hilo principal: {} desde hace {parado} ms", if a.ocupado.load(Relaxed) == 1 { "trabajando" } else { "esperando" });
+            for (h, e, d) in servo::waiting_requests(Duration::from_secs(5)).into_iter().take(60) { let h = apodo(&mut ya, &h.to_string()); let _ = writeln!(t, "petición: {h}, espera a: {e}, {} s", d.as_secs()); }
             estado(&mut t); eprintln!("motor-web: hay algo atascado; lo apunto en {}", ruta.display()); for l in t.lines().take_while(|l| !l.starts_with("hilo ")) { eprintln!("motor-web: {l}") } if let Some(d) = ruta.parent() { let _ = fs::create_dir_all(d); } let _ = fs::write(&ruta, t);
         } }); a
     }
@@ -44,6 +44,12 @@ fn red(t: &mut String) {
     let r = servo::network_summary(); for (n, [v, l, m, p]) in [("nombres", r.lookups), ("conexiones", r.connections)] { let _ = writeln!(t, "red, {n}: {v}, de más de un segundo {l}, fallidas {m}, la peor {p} ms"); }
     let _ = writeln!(t, "red, preguntas repetidas por no tener respuesta: {}; respuestas cortadas que se han seguido: {}", r.repeated, r.resumed);
 }
+/// En vez del nombre de un servidor, un número que es el mismo en todo el apunte: basta para saber si es siempre el mismo. YouTube se dice, porque va por su camino.
+fn apodo(ya: &mut Vec<String>, h: &str) -> String {
+    if ["youtube.com", "googlevideo.com", "ytimg.com"].iter().any(|y| h == *y || h.ends_with(&format!(".{y}"))) { return "YouTube".into() }
+    let k = ya.iter().position(|x| x == h).unwrap_or_else(|| { ya.push(h.into()); ya.len() - 1 }); format!("servidor {}", k + 1)
+}
+#[test] fn apodos() { let mut v = vec![]; assert_eq!(["a.es", "b.es", "a.es", "r1.googlevideo.com", "miyoutube.com"].map(|h| apodo(&mut v, h)), ["servidor 1", "servidor 2", "servidor 1", "YouTube", "servidor 3"]) }
 fn lee(r: impl AsRef<Path>) -> String { fs::read_to_string(r).unwrap_or_default().trim().to_string() }
 /// Los hilos, con lo que esperan, y las conexiones, por puerto y estado.
 fn estado(t: &mut String) {
