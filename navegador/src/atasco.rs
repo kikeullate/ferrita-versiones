@@ -3,6 +3,8 @@
 use std::{collections::{BTreeMap, VecDeque}, fmt::Write, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicU64, Ordering::Relaxed}, Arc, Mutex}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
 const PACIENCIA: Duration = Duration::from_secs(20);
+/// Con el hilo principal parado tanto tiempo no responde ninguna pestaña: se cierra, y la ventana lo arranca otra vez con las mismas páginas.
+const COLGADO: u64 = 60_000;
 /// `cabeza`: lo que tardó en llegar el principio de la página.
 struct Pagina { sitio: String, desde: Instant, cabeza: Option<Duration>, dicho: bool }
 /// Lo que se cuenta aunque no se atasque nada: con qué se dibuja y lo que han tardado las últimas páginas.
@@ -14,7 +16,7 @@ impl Atasco {
         let _ = std::thread::Builder::new().name("atasco".into()).spawn(move || { let mut fijo = false; loop {
             std::thread::sleep(Duration::from_secs(4)); let Some(a) = x.upgrade() else { return }; a.contar(&ruta.with_file_name("web-marcha.txt"));
             // Mientras trabaja en una vuelta; si solo espera a que haya algo que hacer, no está parado.
-            let parado = a.inicio.elapsed().as_millis() as u64 - a.vuelta.load(Relaxed); let quieto = a.ocupado.load(Relaxed) == 1 && parado > 8000;
+            let parado = a.inicio.elapsed().as_millis() as u64 - a.vuelta.load(Relaxed); let quieto = a.ocupado.load(Relaxed) == 1 && parado > 8000; if quieto && parado > COLGADO { eprintln!("motor-web: colgado desde hace {parado} ms, me cierro"); unsafe { libc::_exit(71) } }
             let v: Vec<(String, Duration, bool)> = a.p.lock().unwrap().values_mut().filter(|p| !p.dicho && p.desde.elapsed() > PACIENCIA).map(|p| { p.dicho = true; (p.sitio.clone(), p.desde.elapsed(), p.cabeza.is_some()) }).collect();
             if v.is_empty() && (!quieto || fijo) { fijo = quieto; continue } fijo = quieto;
             let mut t = String::new(); let _ = writeln!(t, "hora: {}", SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()));

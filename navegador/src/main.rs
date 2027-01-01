@@ -44,7 +44,7 @@ impl Drop for Lienzo { fn drop(&mut self) { let _ = fs::remove_file(&self.ruta);
 struct Pestana { w: WebView, sucia: Cell<bool> }
 /// Algo que la página ha pedido y que espera la respuesta de la ventana.
 enum Pregunta { Lista(SelectElement), Color(ColorPicker), Fecha(DateTimePicker), Fichero(FilePicker), Dialogo(SimpleDialog), Menu(ContextMenu), Permiso(PermissionRequest), Clave(AuthenticationRequest), Salir(AllowOrDenyRequest), Pegar(StringRequest), Pantalla(DisplayMediaRequest) }
-struct Motor { servo: RefCell<Option<Servo>>, gl: Rc<dyn RenderingContext>, p: RefCell<BTreeMap<u64, Pestana>>, activa: Cell<u64>, lienzo: RefCell<Option<Lienzo>>, preguntas: RefCell<BTreeMap<u64, Pregunta>>, n: Cell<u64>, pista: Cell<Option<EmbedderControlId>>, carpeta: PathBuf, tam: Cell<(u32, u32, f32)>, tema: Cell<Option<Theme>>, bajadas: RefCell<Bajadas<DownloadId>>, claras: RefCell<Claras>, datos: PathBuf, yo: RefCell<std::rc::Weak<Motor>>, /** El camino corto a la pantalla, si la ventana lo admite. */ directo: RefCell<Option<Directo>>, cauce: Option<i32>, atasco: std::sync::Arc<Atasco> }
+struct Motor { servo: RefCell<Option<Servo>>, gl: Rc<dyn RenderingContext>, p: RefCell<BTreeMap<u64, Pestana>>, activa: Cell<u64>, lienzo: RefCell<Option<Lienzo>>, preguntas: RefCell<BTreeMap<u64, Pregunta>>, n: Cell<u64>, pista: Cell<Option<EmbedderControlId>>, carpeta: PathBuf, limpia: Cell<bool>, tam: Cell<(u32, u32, f32)>, tema: Cell<Option<Theme>>, bajadas: RefCell<Bajadas<DownloadId>>, claras: RefCell<Claras>, datos: PathBuf, yo: RefCell<std::rc::Weak<Motor>>, /** El camino corto a la pantalla, si la ventana lo admite. */ directo: RefCell<Option<Directo>>, cauce: Option<i32>, atasco: std::sync::Arc<Atasco> }
 
 /// Las webs que la persona quiere ver en claro aunque el tema sea oscuro. Una por línea, en la carpeta del motor.
 struct Claras { ruta: PathBuf, l: BTreeSet<String> }
@@ -135,9 +135,9 @@ impl Motor {
             "cerrar" => { self.atasco.acaba(id, false); let p = self.p.borrow_mut().remove(&id); drop(p) }
             "responde" => { let p = self.preguntas.borrow_mut().remove(&id); if let Some(p) = p { self.responder(p, &o[2..]) } }
             "nobajar" => { let i = self.bajadas.borrow_mut().quitar(id); if let (Some(i), Some(s)) = (i, &*self.servo.borrow()) { s.cancel_download(i) } }
-            "borrar" => { if let Some(s) = &*self.servo.borrow() { let d = s.site_data_manager(); d.clear_cookies(None); d.clear_offline_data(); s.network_manager().clear_cache();
-                // Muchas webs guardan la sesión en `localStorage`, no en una cookie.
-                let q = StorageType::Local | StorageType::Session; let v: Vec<String> = d.site_data(q).iter().map(SiteData::name).collect(); d.clear_site_data(&v.iter().map(String::as_str).collect::<Vec<_>>(), q) } let _ = fs::remove_file(self.datos.join("media-devices-secret")); }
+            // Las webs guardan cosas en muchos sitios (cookies, `localStorage`, IndexedDB, cachés) y las páginas abiertas siguen con ellas en la memoria:
+            // lo único que lo borra todo de verdad es cerrarse, vaciar la carpeta y que la ventana vuelva a abrir las páginas.
+            "borrar" => { self.limpia.set(true); return false }
             "fin" => return false,
             // Solo para las pruebas: un fallo a propósito.
             "falla" if std::env::var_os("FERRITA_WEB_CONSOLA").is_some() => panic!("a propósito"),
@@ -213,8 +213,10 @@ impl WebViewDelegate for Motor {
     }
     fn request_navigation(&self, w: WebView, n: NavigationRequest) {
         // Los enlaces de correo, de torrents y demás no son para el motor.
+        if n.url.scheme() == "file" && w.url().is_none_or(|u| u.scheme() != "file") { eprintln!("motor-web: una web ha querido abrir un archivo del equipo"); return n.deny() } // Solo un archivo lleva a otro.
         if matches!(n.url.scheme(), "http" | "https" | "file" | "data" | "blob" | "about" | "javascript") { n.allow() } else { di!("externa", self.cual(&w), n.url); n.deny() }
     }
+    fn notify_popup_blocked(&self, w: WebView, u: Option<Url>) { di!("emergente", self.cual(&w), u.map(String::from).unwrap_or_default()) }
     fn request_unload(&self, w: WebView, p: AllowOrDenyRequest) { let id = self.cual(&w); let n = self.preguntar(Pregunta::Salir(p)); di!("salir", id, n) }
     fn request_create_new(&self, padre: WebView, r: CreateNewWebViewRequest) {
         let id = 1 << 32 | self.numero(); let w = r.builder(self.gl.clone()).delegate(self.delegado()).clipboard_delegate(self.delegado()).hidpi_scale_factor(Scale::new(self.tam.get().2)).build();
@@ -290,6 +292,11 @@ fn compartir(que: &str, mut da: servo::ScreenFrameSink) -> Result<Box<dyn std::a
     std::thread::Builder::new().name("pantalla".into()).spawn(move || { while let Some(t) = p.proxima() { let f = ScreenFrame { width: t.0, height: t.1, data: p.px(t).to_vec() }; p.otra(); if !da(Some(f)) { return } } da(None); }).map_err(|e| e.to_string())?; Ok(Box::new(c))
 }
 
+/// Lo que guarda la ventana en la misma carpeta: lo borra ella si toca.
+const DE_LA_VENTANA: [&str; 4] = ["historial", "pestanas", "borrado", "cookie_jar.lock"];
+/// Quita todo lo que han guardado las webs. Si hay otra ventana abierta, su motor ve que las cookies ya no están y las olvida también.
+fn vaciar(d: &std::path::Path) { for e in fs::read_dir(d).into_iter().flatten().flatten() { if DE_LA_VENTANA.iter().any(|x| e.file_name() == *x) { continue } let p = e.path(); let r = if e.file_type().is_ok_and(|t| t.is_dir()) { fs::remove_dir_all(&p) } else { fs::remove_file(&p) }; if let Err(x) = r { eprintln!("motor-web: {}: {x}", p.display()) } } }
+
 /// Lo que se ve antes de que haya página, del color del tema: en oscuro, nada de fogonazos blancos.
 fn fondo(t: Theme) {
     let mut p = servo::prefs::get().clone(); p.shell_background_color_rgba = if t == Theme::Light { [1., 1., 1., 1.] } else { [18. / 255., 22. / 255., 26. / 255., 1.] };
@@ -300,7 +307,8 @@ fn main() {
     caida::vigilar();
     let a: Vec<String> = std::env::args().collect(); let casa = PathBuf::from(std::env::var("HOME").unwrap_or("/".into()));
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let datos = casa.join(".local/share/ferrita/web"); let _ = fs::create_dir_all(&datos);
+    let datos = casa.join(".local/share/ferrita/web"); let _ = fs::create_dir_all(&datos); let _ = fs::set_permissions(&datos, std::os::unix::fs::PermissionsExt::from_mode(0o700)); // Aquí están las sesiones de las webs.
+   
     // La memoria compartida: la carpeta del usuario en la RAM, que nadie más puede leer.
     let carpeta = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_dir()).unwrap_or("/dev/shm".into());
     let bajadas = std::env::var_os("FERRITA_WEB_DESCARGAS").map(PathBuf::from).unwrap_or_else(|| casa.join("Descargas"));
@@ -318,7 +326,7 @@ fn main() {
     let claras = Claras::leer(datos.join("claras"));
     let opts = Opts { config_dir: Some(datos.clone()), certificate_path: std::env::var("FERRITA_WEB_CERTIFICADOS").ok(), ..Default::default() };
     let servo = ServoBuilder::default().opts(opts).preferences(p).event_loop_waker(Box::new(Despertador(tx))).build();
-    let m = Rc::new(Motor { servo: RefCell::new(Some(servo)), gl, p: Default::default(), activa: Cell::new(0), lienzo: Default::default(), preguntas: Default::default(), n: Cell::new(0), pista: Cell::new(None), carpeta, tam: Cell::new((1024, 700, 1.)), tema: Cell::new(None), bajadas: RefCell::new(Bajadas::nueva(bajadas)), claras: RefCell::new(claras), datos, yo: Default::default(), directo: Default::default(), cauce: std::env::var("FERRITA_WEB_CAUCE").ok().and_then(|x| x.parse().ok()), atasco: Atasco::vigilar(casa.join(".cache/ferrita/web-atasco.txt")) });
+    let m = Rc::new(Motor { servo: RefCell::new(Some(servo)), gl, p: Default::default(), activa: Cell::new(0), lienzo: Default::default(), preguntas: Default::default(), n: Cell::new(0), pista: Cell::new(None), carpeta, limpia: Cell::new(false), tam: Cell::new((1024, 700, 1.)), tema: Cell::new(None), bajadas: RefCell::new(Bajadas::nueva(bajadas)), claras: RefCell::new(claras), datos, yo: Default::default(), directo: Default::default(), cauce: std::env::var("FERRITA_WEB_CAUCE").ok().and_then(|x| x.parse().ok()), atasco: Atasco::vigilar(casa.join(".cache/ferrita/web-atasco.txt")) });
     m.atasco.nota("dibuja", dibuja);
     *m.yo.borrow_mut() = Rc::downgrade(&m); if let Some(s) = &*m.servo.borrow() { s.set_delegate(Rc::new(Oficina(Rc::downgrade(&m)))) } servo::set_screen_capturer(Box::new(compartir)); di!("listo", env!("CARGO_PKG_VERSION"));
     // Un fallo en esta parte se llevaba por delante todas las pestañas. Ahora se apunta y se sigue; si se repite, se cierra solo la página que se ve.
@@ -342,6 +350,6 @@ fn main() {
     }
     // Cierre ordenado: así se guardan las cookies y los datos de las webs.
     m.p.borrow_mut().clear(); m.preguntas.borrow_mut().clear(); m.lienzo.borrow_mut().take(); m.bajadas.borrow_mut().quitar_todas();
-    let s = m.servo.borrow_mut().take(); drop(s); std::thread::sleep(Duration::from_millis(50)); unsafe { libc::_exit(0) }
+    let s = m.servo.borrow_mut().take(); drop(s); if m.limpia.get() { vaciar(&m.datos) } std::thread::sleep(Duration::from_millis(50)); unsafe { libc::_exit(0) }
 }
 #[allow(unused)] type Medidas = (CSSPixel, DeviceIndependentPixel);
