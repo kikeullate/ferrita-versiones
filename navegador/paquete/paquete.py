@@ -121,7 +121,12 @@ for n, g in LETRAS.items():
         for x in glob.glob(f"{d}/usr/share/fonts/**/{g}", recursive=True): pon(x, f"{R}/letras/{os.path.basename(x)}")
 pon(f"{AQUI}/fuentes.conf", f"{R}/fuentes.conf")
 
+subprocess.run([sys.executable, "-I", f"{AQUI}/filtros.py", f"{R}/filtros"], check=True)
+
 L = f"{W}/licencias"; os.makedirs(L)
+with open(f"{L}/LISTAS-DE-ANUNCIOS.txt", "w") as o:
+    o.write("EasyList, EasyPrivacy y EasyList Spanish: The EasyList authors, https://easylist.to, GPL 3 o CC BY-SA 3.0 o posterior.\n"
+            "Listas de uBlock Origin y sus recursos (recursos.json): Raymond Hill y otros, https://github.com/uBlockOrigin/uAssets y https://github.com/gorhill/uBlock, GPL 3.\n")
 with open(f"{L}/COMPONENTES.txt", "w") as o:
     o.write("Programas ajenos que acompañan al motor web, sacados de los paquetes de Arch Linux.\nSu código está en https://gitlab.archlinux.org/archlinux/packaging/packages/NOMBRE\n\n")
     for n in sorted(usados): r, f, s, v, l = fichas[n]; o.write(f"{n} {v} | {l}\n")

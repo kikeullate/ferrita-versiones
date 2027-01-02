@@ -7,6 +7,7 @@ mod atasco;
 mod caida;
 mod cauce;
 mod directo;
+mod filtro;
 mod latido;
 mod bajar;
 mod linea;
@@ -44,7 +45,7 @@ impl Drop for Lienzo { fn drop(&mut self) { let _ = fs::remove_file(&self.ruta);
 struct Pestana { w: WebView, sucia: Cell<bool> }
 /// Algo que la página ha pedido y que espera la respuesta de la ventana.
 enum Pregunta { Lista(SelectElement), Color(ColorPicker), Fecha(DateTimePicker), Fichero(FilePicker), Dialogo(SimpleDialog), Menu(ContextMenu), Permiso(PermissionRequest), Clave(AuthenticationRequest), Salir(AllowOrDenyRequest), Pegar(StringRequest), Pantalla(DisplayMediaRequest) }
-struct Motor { servo: RefCell<Option<Servo>>, gl: Rc<dyn RenderingContext>, p: RefCell<BTreeMap<u64, Pestana>>, activa: Cell<u64>, lienzo: RefCell<Option<Lienzo>>, preguntas: RefCell<BTreeMap<u64, Pregunta>>, n: Cell<u64>, pista: Cell<Option<EmbedderControlId>>, carpeta: PathBuf, limpia: Cell<bool>, tam: Cell<(u32, u32, f32)>, tema: Cell<Option<Theme>>, bajadas: RefCell<Bajadas<DownloadId>>, claras: RefCell<Claras>, datos: PathBuf, yo: RefCell<std::rc::Weak<Motor>>, /** El camino corto a la pantalla, si la ventana lo admite. */ directo: RefCell<Option<Directo>>, cauce: Option<i32>, atasco: std::sync::Arc<Atasco> }
+struct Motor { servo: RefCell<Option<Servo>>, gl: Rc<dyn RenderingContext>, p: RefCell<BTreeMap<u64, Pestana>>, activa: Cell<u64>, lienzo: RefCell<Option<Lienzo>>, preguntas: RefCell<BTreeMap<u64, Pregunta>>, n: Cell<u64>, pista: Cell<Option<EmbedderControlId>>, carpeta: PathBuf, limpia: Cell<bool>, tam: Cell<(u32, u32, f32)>, tema: Cell<Option<Theme>>, bajadas: RefCell<Bajadas<DownloadId>>, claras: RefCell<Claras>, filtro: std::sync::Arc<filtro::Filtro>, datos: PathBuf, yo: RefCell<std::rc::Weak<Motor>>, /** El camino corto a la pantalla, si la ventana lo admite. */ directo: RefCell<Option<Directo>>, cauce: Option<i32>, atasco: std::sync::Arc<Atasco> }
 
 /// Las webs que la persona quiere ver en claro aunque el tema sea oscuro. Una por línea, en la carpeta del motor.
 struct Claras { ruta: PathBuf, l: BTreeSet<String> }
@@ -120,10 +121,13 @@ impl Motor {
                 self.atasco.empieza(id, &u); w.hide(); self.poner(id, w, Some(&u));
             }
             "ver" => self.ver(id),
+            // La persona ha dejado abrir la ventana que la página quería: la abre la propia página, para que puedan hablarse (así se entra con la cuenta de otra web).
+            "deja" => if let Some(w) = self.web(id) { w.notify_user_activation(); w.evaluate_javascript(format!("void open({:?})", t(2)), |_| {}) },
             "tam" => { let (w, h) = ((n(1) as u32).clamp(1, 16384), (n(2) as u32).clamp(1, 16384)); let e = (n(3) as f32).clamp(0.5, 8.); self.tam.set((w, h, e)); if let Some(p) = self.web(self.activa.get()) { p.set_hidpi_scale_factor(Scale::new(e)); p.resize(PhysicalSize::new(w, h)); if let Some(p) = self.p.borrow().get(&self.activa.get()) { p.sucia.set(true) } } else { self.gl.resize(PhysicalSize::new(w, h)) } }
             "zoom" => if let Some(w) = self.web(id) { w.set_page_zoom((n(2) as f32).clamp(0.2, 5.)) },
             "tema" => { let x = if t(1) == "claro" { Theme::Light } else { Theme::Dark }; self.tema.set(Some(x)); fondo(x); for p in self.p.borrow().values() { self.entonar(&p.w, p.w.url().as_ref()); } }
             "claridad" => if let Some(u) = self.web(id).and_then(|w| w.url()) { self.claras.borrow_mut().cambiar(&u); for (i, p) in self.p.borrow().iter() { let c = self.entonar(&p.w, p.w.url().as_ref()); di!("clara", i, si(c)) } }
+            "filtro" => match t(1) { "web" => if let Some(u) = self.web(n(2) as u64).and_then(|w| w.url()) { self.filtro.cambiar(&u) }, "nuevas" => cargar(&self.filtro, None), x => self.filtro.poner(x == "1") },
             "visto" => if let Some(l) = &mut *self.lienzo.borrow_mut() && t(1) == l.ruta.to_string_lossy() && let Some(x) = l.ocupado.get_mut(n(2) as usize) { *x = false },
             "directo" if self.cauce.is_some() && self.directo.borrow().is_none() => {
                 let v: Vec<u64> = o[1..].iter().filter_map(|x| x.parse().ok()).collect(); let _ = self.gl.make_current();
@@ -131,8 +135,12 @@ impl Motor {
             }
             "libre" => if let Some(d) = &mut *self.directo.borrow_mut() { d.soltar(id, n(2) as usize) },
             "copia" => { self.atasco.nota("páginas", "se copian: el escritorio no admite las imágenes de esta tarjeta".into()); *self.directo.borrow_mut() = None; self.ensuciar() }
-            "repinta" => self.ensuciar(),
-            "cerrar" => { self.atasco.acaba(id, false); let p = self.p.borrow_mut().remove(&id); drop(p) }
+            "repinta" => {
+                // Si no queda dónde pintar, es que se ha perdido la cuenta de lo que la ventana tenía: se empieza de nuevo.
+                if let Some(d) = &mut *self.directo.borrow_mut() && d.libre().is_none() { d.renovar() } { let mut l = self.lienzo.borrow_mut(); if l.as_ref().is_some_and(|l| l.ocupado.iter().all(|o| *o)) { *l = None } }
+                if t(1) == "ciega" { self.atasco.nota("imagen", "la pestaña no enseñaba nada y se ha pedido otra vez".into()) } self.ensuciar()
+            }
+            "cerrar" => { self.atasco.acaba(id, false); let p = self.p.borrow_mut().remove(&id); if let Some(p) = &p { self.filtro.olvidar(p.w.id()) } drop(p) }
             "responde" => { let p = self.preguntas.borrow_mut().remove(&id); if let Some(p) = p { self.responder(p, &o[2..]) } }
             "nobajar" => { let i = self.bajadas.borrow_mut().quitar(id); if let (Some(i), Some(s)) = (i, &*self.servo.borrow()) { s.cancel_download(i) } }
             // Las webs guardan cosas en muchos sitios (cookies, `localStorage`, IndexedDB, cachés) y las páginas abiertas siguen con ellas en la memoria:
@@ -161,6 +169,7 @@ impl Motor {
                 }
                 "editar" => { w.notify_input_event(InputEvent::EditingAction(match t(2) { "copiar" => ClipboardAction::Copy, "cortar" => ClipboardAction::Cut, _ => ClipboardAction::Paste })); }
                 "medio" => w.notify_media_session_action_event(if t(2) == "seguir" { MediaSessionActionType::Play } else { MediaSessionActionType::Pause }),
+                "calla" => w.set_muted(t(2) == "1"),
                 "guion" => { let i = t(3).to_string(); w.evaluate_javascript(t(2), move |r| di!("dicho", i, match r { Ok(JSValue::String(t)) => t, Ok(v) => format!("{v:?}"), Err(e) => format!("error: {e:?}") })) }
                 _ => eprintln!("motor-web: no entiendo «{}»", t(0)),
             } }
@@ -191,7 +200,7 @@ fn accion(t: &str) -> Option<ContextMenuAction> { ACCIONES.iter().find(|a| a.1 =
 
 impl WebViewDelegate for Motor {
     fn screen_geometry(&self, _: WebView) -> Option<ScreenGeometry> { let (w, h, _) = self.tam.get(); let t = euclid::Size2D::new(w as i32, h as i32); Some(ScreenGeometry { size: t, available_size: t, window_rect: servo::DeviceIntRect::from_size(t) }) }
-    fn notify_url_changed(&self, w: WebView, u: Url) { let id = self.cual(&w); di!("clara", id, si(self.entonar(&w, Some(&u)))); di!("url", id, u) }
+    fn notify_url_changed(&self, w: WebView, u: Url) { let id = self.cual(&w); self.filtro.pagina(w.id(), &u); di!("clara", id, si(self.entonar(&w, Some(&u)))); di!("url", id, u) }
     fn notify_page_title_changed(&self, w: WebView, t: Option<String>) { di!("titulo", self.cual(&w), t.unwrap_or_default()) }
     fn notify_status_text_changed(&self, w: WebView, t: Option<String>) { di!("estado", self.cual(&w), t.unwrap_or_default()) }
     fn notify_load_status_changed(&self, w: WebView, s: LoadStatus) { match s { LoadStatus::Started => {} LoadStatus::HeadParsed => self.atasco.llega(self.cual(&w)), LoadStatus::Complete => { let n = self.cual(&w); self.atasco.llega(n); self.atasco.acaba(n, true) } LoadStatus::Stopped => self.atasco.acaba(self.cual(&w), false) } di!("carga", self.cual(&w), match s { LoadStatus::Started => 0, LoadStatus::HeadParsed => 1, LoadStatus::Complete => 2, LoadStatus::Stopped => 3 }) }
@@ -303,6 +312,11 @@ fn fondo(t: Theme) {
     servo::prefs::set(p);
 }
 
+/// Lee las listas de anuncios: las que vienen con Ferrita y las que la ventana haya bajado después.
+fn cargar(f: &std::sync::Arc<filtro::Filtro>, avisa: Option<Box<dyn FnOnce() + Send>>) {
+    /* En privado, la casa es una de usar y tirar; las listas no dicen nada de lo que se visita y valen las de siempre. */ let casa = PathBuf::from(std::env::var("FERRITA_WEB_CASA").or(std::env::var("HOME")).unwrap_or("/".into())); let serie = std::env::var_os("FERRITA_WEB_FILTROS").map_or("/usr/lib/ferrita/web/filtros".into(), PathBuf::from);
+    f.cargar(vec![casa.join(".local/share/ferrita/filtros"), serie], casa.join(".cache/ferrita/filtros"), move || if let Some(a) = avisa { a() })
+}
 fn main() {
     caida::vigilar();
     let a: Vec<String> = std::env::args().collect(); let casa = PathBuf::from(std::env::var("HOME").unwrap_or("/".into()));
@@ -325,8 +339,9 @@ fn main() {
     for x in a.iter().filter_map(|x| x.strip_prefix("--pref=")) { let (k, v) = x.split_once('=').unwrap_or((x, "true")); p.set_value(k, PrefValue::from_booleanish_str(v)) }
     let claras = Claras::leer(datos.join("claras"));
     let opts = Opts { config_dir: Some(datos.clone()), certificate_path: std::env::var("FERRITA_WEB_CERTIFICADOS").ok(), ..Default::default() };
+    let filtro = filtro::Filtro::nuevo(datos.join("anuncios")); { let a = tx.clone(); cargar(&filtro, Some(Box::new(move || { let _ = a.send(Suceso::Despierta); }))) } servo::set_content_filter(Box::new(filtro::Puesto(filtro.clone())));
     let servo = ServoBuilder::default().opts(opts).preferences(p).event_loop_waker(Box::new(Despertador(tx))).build();
-    let m = Rc::new(Motor { servo: RefCell::new(Some(servo)), gl, p: Default::default(), activa: Cell::new(0), lienzo: Default::default(), preguntas: Default::default(), n: Cell::new(0), pista: Cell::new(None), carpeta, limpia: Cell::new(false), tam: Cell::new((1024, 700, 1.)), tema: Cell::new(None), bajadas: RefCell::new(Bajadas::nueva(bajadas)), claras: RefCell::new(claras), datos, yo: Default::default(), directo: Default::default(), cauce: std::env::var("FERRITA_WEB_CAUCE").ok().and_then(|x| x.parse().ok()), atasco: Atasco::vigilar(casa.join(".cache/ferrita/web-atasco.txt")) });
+    let m = Rc::new(Motor { servo: RefCell::new(Some(servo)), gl, p: Default::default(), activa: Cell::new(0), lienzo: Default::default(), preguntas: Default::default(), n: Cell::new(0), pista: Cell::new(None), carpeta, limpia: Cell::new(false), tam: Cell::new((1024, 700, 1.)), tema: Cell::new(None), bajadas: RefCell::new(Bajadas::nueva(bajadas)), claras: RefCell::new(claras), filtro, datos, yo: Default::default(), directo: Default::default(), cauce: std::env::var("FERRITA_WEB_CAUCE").ok().and_then(|x| x.parse().ok()), atasco: Atasco::vigilar(casa.join(".cache/ferrita/web-atasco.txt")) });
     m.atasco.nota("dibuja", dibuja);
     *m.yo.borrow_mut() = Rc::downgrade(&m); if let Some(s) = &*m.servo.borrow() { s.set_delegate(Rc::new(Oficina(Rc::downgrade(&m)))) } servo::set_screen_capturer(Box::new(compartir)); di!("listo", env!("CARGO_PKG_VERSION"));
     // Un fallo en esta parte se llevaba por delante todas las pestañas. Ahora se apunta y se sigue; si se repite, se cierra solo la página que se ve.
@@ -346,6 +361,7 @@ fn main() {
         // Se atiende todo lo que haya llegado antes de dar una vuelta al motor.
         loop { match s { Suceso::Orden(o) => if !salvo(&mut || m.orden(&o)) { break 'todo }, Suceso::Fin => break 'todo, Suceso::Despierta => {} } match rx.try_recv() { Ok(x) => s = x, Err(_) => break } }
         salvo(&mut || { if let Some(s) = &*m.servo.borrow() { s.spin_event_loop() } true });
+        for (w, si_, n) in m.filtro.novedades() { let id = m.p.borrow().iter().find(|(_, p)| p.w.id() == w).map(|(i, _)| *i); if let Some(id) = id { di!("anuncios", id, si(si_), n) } }
         salvo(&mut || { m.dibujar(); true });
     }
     // Cierre ordenado: así se guardan las cookies y los datos de las webs.

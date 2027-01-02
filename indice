@@ -1,16 +1,16 @@
-87a4e6396c2aaaaea5d7c8072f1dbd3ec4ca6a834f66271aabc7c4e49ed1cea3b2b8486a2ac738987449ce179c6bc6609c21840ec6014fe088a7d2dd312f6007
-version = 0.8.20
-serie = 1798845421
-fecha = 2027-01-01
-lista = 24c55905a715dd9f160c8115e48f3dd0ceb5575015cf93e254c7c747948332d5
-tam = 1316923796
-nota1 = Dictado: vuelve a escribir en cualquier programa
-nota2 = Terminal: Ctrl+C y Ctrl+V copian y pegan, y menú del botón derecho también en los campos de texto
-nota3 = Navegador: cambiar la calidad de un vídeo ya no lo deja cargando
-nota4 = Trackpad: el desplazamiento sigue un poco al soltar, también en las aplicaciones
-nota5 = Red: con el cable puesto se usa el cable, la wifi elige el mejor punto y deja el wifi 7 si va mal
-nota6 = Menú y Ajustes ordenados: cada cosa en un solo sitio, con buscador
-nota7 = Antivirus: menos falsas alarmas, y Yunque puede mirar qué ha pasado
-nota8 = Cine: se puede cambiar de escritorio y volver
-nota9 = Instalador: internet antes de instalar, y discos y particiones más claros
-nota10 = Bloqueo: entrar con la huella, si el lector es compatible
+91c33d0d847553e82b2a4d28b518e59c100fa48fb653efedcab8cd1f274a564f58bf13ecfbbcb04aa451bf93628e5f7900aba88aa517a9989f7a630bcd8ecd08
+version = 0.8.21
+serie = 1798855363
+fecha = 2027-01-02
+lista = 03f8f175ac888df9b2230c94e9a3f385d37112de640357e977f43bd7ca85e68a
+tam = 1344875347
+nota1 = Lanzador de aplicaciones con Super + D, y buscador de programas, archivos y documentos con Super + S
+nota2 = Navegador: bloqueo de anuncios, con un escudo en la barra para quitarlo en una web. En YouTube está apagado
+nota3 = Navegador: atrás y adelante se saltan los pasos que añaden las webs, y hay botón de inicio
+nota4 = Navegador: las pestañas se ordenan, se fijan, se silencian y pasan a otra ventana
+nota5 = Trackpad: 3 o 4 dedos de lado cambian de escritorio; arriba, todos los escritorios; abajo, despejar. Pellizcar cambia el tamaño
+nota6 = Archivos: pestañas
+nota7 = Cerca: envía y recibe archivos con equipos y móviles de la misma red que usen LocalSend
+nota8 = Juegos: Super + J deja el juego en pausa y vuelve a él
+nota9 = Juegos: la ventana del lanzador se ve por delante de la pantalla de carga
+nota10 = Actualizaciones: el aviso de versión nueva llega antes

@@ -75,6 +75,8 @@ impl Directo {
         while self.gl.get_error() != gl::NO_ERROR {} Ok(Some(p))
     }
     pub fn libre(&self) -> Option<usize> { self.h.iter().position(|h| !h.ocupada) }
+    /// La próxima vez se hacen hojas nuevas.
+    pub fn renovar(&mut self) { self.w = 0 }
     pub fn soltar(&mut self, vez: u64, k: usize) { if vez == self.vez && let Some(h) = self.h.get_mut(k) { h.ocupada = false } }
     /// Copia, dentro de la tarjeta, lo que se acaba de pintar en el marco que está puesto. Va dándole la vuelta: OpenGL empieza por abajo y la pantalla por arriba.
     pub fn estampar(&mut self, k: usize) -> bool {
