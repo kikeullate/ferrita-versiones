@@ -1,0 +1,14 @@
+--- a/src/gemm.rs	2027-01-02 13:08:42.753919148 +0000
++++ b/src/gemm.rs	2027-01-02 13:08:42.781573925 +0000
+@@ -85,6 +85,11 @@
+         /// If `b_transposed.len() != n * k`.
+         pub fn new(b_transposed: &[i8], n: usize, k: usize) -> Option<PreparedB> {
+             assert_eq!(b_transposed.len(), n * k, "B length must be n * k");
++            // The kernel is compiled for AVX2: without it, the scalar one does the work.
++            #[cfg(target_arch = "x86_64")]
++            if !std::arch::is_x86_feature_detected!("avx2") || std::env::var_os("FXTRANSLATE_SCALAR").is_some() {
++                return None;
++            }
+             // SAFETY: pointer/len are consistent with (n, k); the shim only reads
+             // n*k bytes and copies them into its own buffer.
+             let handle = unsafe { gemmology_prepare_b(b_transposed.as_ptr(), n, k) };

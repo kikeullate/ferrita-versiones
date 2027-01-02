@@ -1,10 +1,12 @@
-f0997945f59e2cadd65f18fe10b3e25c3ec9a3b6253a26347aa74ebabe877b485aacaa3ea203b9eb18ebfabc276591553c62dd1f1aa8e72865f42de50e71740c
-version = 0.8.22
-serie = 1798891098
+a04a4c9b94565b860b3280ad7a2b7b006c310cdd97c0b6eafc763e95690d96925d5002429905fab53513fae9839920cc93104932169604871c234d9a5cc2e902
+version = 0.8.23
+serie = 1798904150
 fecha = 2027-01-02
-lista = e70e77d0d7dfa823f61c4fbb101b502fb63becff82c54cf7699223d3614216b9
-tam = 1354784845
-nota1 = Archivos: los comprimidos (ZIP, RAR, 7z, tar) se abren como carpetas
-nota2 = Archivos: arrastra a otros programas, como el correo o el navegador, y suelta aquí lo de ellos
-nota3 = Tienda: programas del AUR hechos en Rust, si los activas. Está apagado de fábrica
-nota4 = AUR: Ferrita revisa cada receta antes de instalarla, y el programa se usa encerrado, con los permisos que le des
+lista = 57797d1863e11db1e33432d96ad1d0b9b1e699a8cf341a72d731c90e3f1afb16
+tam = 1360119527
+nota1 = Navegador: traduce páginas en el propio equipo, retoma las descargas cortadas y usa mejor la tarjeta gráfica
+nota2 = Archivos: las carpetas de red grandes abren bien, y los discos se expulsan, renombran y formatean desde ahí
+nota3 = Contraseñas: al enlazar con 1Password, si algo falla te dice qué es
+nota4 = Correo: más completo, y ya no se pierde lo que archivas o mueves nada más llegar
+nota5 = Claude y ChatGPT usan la tarjeta Nvidia. La primera vez se descargan unos 340 MB más
+nota6 = Fotos por fecha y con filtro, cuadros que siempre caben en su ventana, y una toma de red vacía ya no se toca

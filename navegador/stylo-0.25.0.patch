@@ -360,6 +360,208 @@ index eacb0ed96b59a2985cf843048df94339e315fe4c..5f88915a0a2a420d4aeaf30fba77b9a4
  pub struct Direction(pub Atom);
  
  /// Horizontal values for the :dir() pseudo class
+diff --git a/servo/media_features.rs b/servo/media_features.rs
+index 45fe968da95e4f24489ac99f9c93c2b3e3adf997..045980043792f9f0c09856da82bce2ecceeb2ff5 100644
+--- a/servo/media_features.rs
++++ b/servo/media_features.rs
+@@ -11,7 +11,9 @@ use crate::queries::values::{
+     PrefersReducedTransparency,
+ };
+ use crate::values::computed::{CSSPixelLength, Context, Ratio, Resolution};
++use crate::Atom;
+ use std::fmt::Debug;
++use std::sync::LazyLock;
+ 
+ /// https://drafts.csswg.org/mediaqueries-4/#width
+ fn eval_width(context: &Context) -> CSSPixelLength {
+@@ -198,8 +200,180 @@ fn eval_aspect_ratio(context: &Context) -> Ratio {
+     Ratio::new(size.width.0 as f32, size.height.0 as f32)
+ }
+ 
++#[derive(Clone, Copy, Debug, FromPrimitive, Parse, PartialEq, PartialOrd, ToCss)]
++#[repr(u8)]
++enum ColorGamut {
++    Srgb,
++    P3,
++    Rec2020,
++}
++
++/// https://drafts.csswg.org/mediaqueries-4/#color-gamut
++fn eval_color_gamut(_: &Context, query_value: Option<ColorGamut>) -> bool {
++    // Everything is painted in sRGB.
++    query_value.is_none_or(|value| value == ColorGamut::Srgb)
++}
++
++#[derive(Clone, Copy, Debug, FromPrimitive, Parse, PartialEq, ToCss)]
++#[repr(u8)]
++enum DynamicRange {
++    Standard,
++    High,
++}
++
++/// https://drafts.csswg.org/mediaqueries-5/#dynamic-range
++fn eval_dynamic_range(_: &Context, query_value: Option<DynamicRange>) -> bool {
++    query_value == Some(DynamicRange::Standard)
++}
++
++/// https://drafts.csswg.org/mediaqueries-4/#color
++fn eval_color(_: &Context) -> i32 {
++    8
++}
++
++/// https://drafts.csswg.org/mediaqueries-4/#color-index
++/// https://drafts.csswg.org/mediaqueries-4/#monochrome
++fn eval_zero(_: &Context) -> i32 {
++    0
++}
++
++/// https://drafts.csswg.org/mediaqueries-4/#grid
++fn eval_grid(_: &Context) -> bool {
++    false
++}
++
++#[derive(Clone, Copy, Debug, FromPrimitive, Parse, PartialEq, ToCss)]
++#[repr(u8)]
++enum DisplayMode {
++    Browser,
++    MinimalUi,
++    Standalone,
++    Fullscreen,
++}
++
++/// https://drafts.csswg.org/mediaqueries-5/#display-mode
++fn eval_display_mode(_: &Context, query_value: Option<DisplayMode>) -> bool {
++    query_value.is_none_or(|value| value == DisplayMode::Browser)
++}
++
++#[derive(Clone, Copy, Debug, FromPrimitive, Parse, PartialEq, ToCss)]
++#[repr(u8)]
++enum Scripting {
++    None,
++    InitialOnly,
++    Enabled,
++}
++
++/// https://drafts.csswg.org/mediaqueries-5/#scripting
++fn eval_scripting(_: &Context, query_value: Option<Scripting>) -> bool {
++    query_value.is_none_or(|value| value == Scripting::Enabled)
++}
++
++#[derive(Clone, Copy, Debug, FromPrimitive, Parse, PartialEq, ToCss)]
++#[repr(u8)]
++enum ForcedColors {
++    None,
++    Active,
++}
++
++/// https://drafts.csswg.org/mediaqueries-5/#forced-colors
++fn eval_forced_colors(_: &Context, query_value: Option<ForcedColors>) -> bool {
++    query_value == Some(ForcedColors::None)
++}
++
++#[derive(Clone, Copy, Debug, FromPrimitive, Parse, PartialEq, ToCss)]
++#[repr(u8)]
++enum InvertedColors {
++    None,
++    Inverted,
++}
++
++/// https://drafts.csswg.org/mediaqueries-5/#inverted
++fn eval_inverted_colors(_: &Context, query_value: Option<InvertedColors>) -> bool {
++    query_value == Some(InvertedColors::None)
++}
++
++#[derive(Clone, Copy, Debug, FromPrimitive, Parse, PartialEq, ToCss)]
++#[repr(u8)]
++enum Update {
++    None,
++    Slow,
++    Fast,
++}
++
++/// https://drafts.csswg.org/mediaqueries-4/#update
++fn eval_update(_: &Context, query_value: Option<Update>) -> bool {
++    query_value.is_none_or(|value| value == Update::Fast)
++}
++
+ /// A list with all the media features that Servo supports.
+-pub static MEDIA_FEATURES: [QueryFeatureDescription; 19] = [
++pub static MEDIA_FEATURES: LazyLock<Vec<QueryFeatureDescription>> = LazyLock::new(|| vec![
++    feature!(
++        Atom::from("color-gamut"),
++        AllowsRanges::No,
++        keyword_evaluator!(eval_color_gamut, ColorGamut),
++        FeatureFlags::empty(),
++    ),
++    feature!(
++        Atom::from("dynamic-range"),
++        AllowsRanges::No,
++        keyword_evaluator!(eval_dynamic_range, DynamicRange),
++        FeatureFlags::empty(),
++    ),
++    feature!(
++        atom!("color"),
++        AllowsRanges::Yes,
++        Evaluator::Integer(eval_color),
++        FeatureFlags::empty(),
++    ),
++    feature!(
++        Atom::from("color-index"),
++        AllowsRanges::Yes,
++        Evaluator::Integer(eval_zero),
++        FeatureFlags::empty(),
++    ),
++    feature!(
++        Atom::from("monochrome"),
++        AllowsRanges::Yes,
++        Evaluator::Integer(eval_zero),
++        FeatureFlags::empty(),
++    ),
++    feature!(
++        Atom::from("grid"),
++        AllowsRanges::No,
++        Evaluator::BoolInteger(eval_grid),
++        FeatureFlags::empty(),
++    ),
++    feature!(
++        Atom::from("display-mode"),
++        AllowsRanges::No,
++        keyword_evaluator!(eval_display_mode, DisplayMode),
++        FeatureFlags::empty(),
++    ),
++    feature!(
++        Atom::from("scripting"),
++        AllowsRanges::No,
++        keyword_evaluator!(eval_scripting, Scripting),
++        FeatureFlags::empty(),
++    ),
++    feature!(
++        Atom::from("forced-colors"),
++        AllowsRanges::No,
++        keyword_evaluator!(eval_forced_colors, ForcedColors),
++        FeatureFlags::empty(),
++    ),
++    feature!(
++        Atom::from("inverted-colors"),
++        AllowsRanges::No,
++        keyword_evaluator!(eval_inverted_colors, InvertedColors),
++        FeatureFlags::empty(),
++    ),
++    feature!(
++        Atom::from("update"),
++        AllowsRanges::No,
++        keyword_evaluator!(eval_update, Update),
++        FeatureFlags::empty(),
++    ),
+     feature!(
+         atom!("width"),
+         AllowsRanges::Yes,
+@@ -317,4 +491,4 @@ pub static MEDIA_FEATURES: [QueryFeatureDescription; 19] = [
+         ),
+         FeatureFlags::empty(),
+     ),
+-];
++]);
 diff --git a/servo/mod.rs b/servo/mod.rs
 index 173cad72f32234831436d8d19f6370593915975a..c81d98b1eee6d09653c7584ef9b6769bd62fbe9a 100644
 --- a/servo/mod.rs

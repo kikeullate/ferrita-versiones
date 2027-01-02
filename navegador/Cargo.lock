@@ -2385,6 +2385,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "fxtranslate"
+version = "0.5.1"
+dependencies = [
+ "cc",
+ "icu_segmenter",
+ "memmap2",
+]
+
+[[package]]
 name = "gaol"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2853,9 +2862,9 @@ dependencies = [
 
 [[package]]
 name = "h2"
-version = "0.4.20"
+version = "0.4.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2916,6 +2925,8 @@ version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
 dependencies = [
+ "allocator-api2",
+ "equivalent",
  "foldhash 0.1.5",
 ]
 
@@ -4324,8 +4335,11 @@ name = "motor-web"
 version = "0.9.0"
 dependencies = [
  "adblock",
+ "aws-lc-rs",
  "dpi",
  "euclid",
+ "flate2",
+ "fxtranslate",
  "gleam",
  "libc",
  "memmap2",
@@ -4334,6 +4348,7 @@ dependencies = [
  "servo",
  "servo-allocator",
  "url",
+ "whatlang",
 ]
 
 [[package]]
@@ -10058,6 +10073,15 @@ name = "weezl"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a28ac98ddc8b9274cb41bb4d9d4d5c425b6020c50c46f25559911905610b4a88"
+
+[[package]]
+name = "whatlang"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f5e8f38b596e2a359b755342473520a99421e43658548c79489ee221b728c107"
+dependencies = [
+ "hashbrown 0.15.5",
+]
 
 [[package]]
 name = "winapi"
