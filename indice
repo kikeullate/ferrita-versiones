@@ -1,16 +1,10 @@
-91c33d0d847553e82b2a4d28b518e59c100fa48fb653efedcab8cd1f274a564f58bf13ecfbbcb04aa451bf93628e5f7900aba88aa517a9989f7a630bcd8ecd08
-version = 0.8.21
-serie = 1798855363
+f0997945f59e2cadd65f18fe10b3e25c3ec9a3b6253a26347aa74ebabe877b485aacaa3ea203b9eb18ebfabc276591553c62dd1f1aa8e72865f42de50e71740c
+version = 0.8.22
+serie = 1798891098
 fecha = 2027-01-02
-lista = 03f8f175ac888df9b2230c94e9a3f385d37112de640357e977f43bd7ca85e68a
-tam = 1344875347
-nota1 = Lanzador de aplicaciones con Super + D, y buscador de programas, archivos y documentos con Super + S
-nota2 = Navegador: bloqueo de anuncios, con un escudo en la barra para quitarlo en una web. En YouTube está apagado
-nota3 = Navegador: atrás y adelante se saltan los pasos que añaden las webs, y hay botón de inicio
-nota4 = Navegador: las pestañas se ordenan, se fijan, se silencian y pasan a otra ventana
-nota5 = Trackpad: 3 o 4 dedos de lado cambian de escritorio; arriba, todos los escritorios; abajo, despejar. Pellizcar cambia el tamaño
-nota6 = Archivos: pestañas
-nota7 = Cerca: envía y recibe archivos con equipos y móviles de la misma red que usen LocalSend
-nota8 = Juegos: Super + J deja el juego en pausa y vuelve a él
-nota9 = Juegos: la ventana del lanzador se ve por delante de la pantalla de carga
-nota10 = Actualizaciones: el aviso de versión nueva llega antes
+lista = e70e77d0d7dfa823f61c4fbb101b502fb63becff82c54cf7699223d3614216b9
+tam = 1354784845
+nota1 = Archivos: los comprimidos (ZIP, RAR, 7z, tar) se abren como carpetas
+nota2 = Archivos: arrastra a otros programas, como el correo o el navegador, y suelta aquí lo de ellos
+nota3 = Tienda: programas del AUR hechos en Rust, si los activas. Está apagado de fábrica
+nota4 = AUR: Ferrita revisa cada receta antes de instalarla, y el programa se usa encerrado, con los permisos que le des
